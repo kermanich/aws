@@ -3,7 +3,7 @@
 
 usage: rules-off.py <empty folder for the copy> [name of one rule]
 """
-import pathlib, shutil, subprocess, sys
+import pathlib, re, shutil, subprocess, sys
 
 here = pathlib.Path(__file__).resolve().parents[1]
 engine, core = "aws/crates/engine/src/", "core/crates/control/src/"
@@ -42,6 +42,18 @@ RULES = [
        'json!(format!("{}-{round}-{}", p.token, (self.client.clock)()))'),
       (engine + "act.rs", "pub async fn find(&self, p: &Perform) -> Result<Vec<Found>, Fault> {",
        "pub async fn find(&self, p: &Perform) -> Result<Vec<Found>, Fault> {\n        if true { let _ = p; return Ok(vec![]); }")]),
+    ("a replacement counts only when the new object exists", "another_network",
+     [(engine + "decide.rs", "m.new = Some(now);", "m.applied = now;")]),
+    ("a replica is only deleted without a snapshot if RDS agrees", "promoted",
+     [(engine + "act.rs", "if copy && !really {", "if false && copy && !really {")]),
+    ("a create that was accepted is never started again", "eight_points",
+     [(core + "driver.rs", "_ => i.attempt == 1 || b.local", "_ => true || b.local")]),
+    ("equal names of different kinds", "same_name",
+     [(core + "plan.rs", "Some(o) if o.kind != d.kind => None,", "Some(o) if false && o.kind != d.kind => None,")]),
+    ("what nobody has looked at counts as a loss", "nobody_has_looked_at",
+     [(engine + "depth.rs", '_ => named(&format!("possibly data: nobody', '_ if true => Loss::Nothing,\n        _ => named(&format!("possibly data: nobody')]),
+    ("nothing without a mark is taken over unasked", "never_taken_over",
+     [(core + "driver.rs", "if ours.is_empty() && !unmarked.is_empty() {", "if ours.is_empty() && !unmarked.is_empty() {\n                ours = unmarked.clone();\n            }\n            if false {")]),
 ]
 
 
@@ -56,14 +68,15 @@ def main():
     bad = 0
 
     def test(name):
-        c = ["cargo", "test", "-q", "-p", "kermanich-aws-trial", "--test", "rules", "--test", "points", "--", name]
+        c = ["cargo", "test", "-q", "--no-fail-fast", "-p", "kermanich-aws-trial", "-p", "kermanich-engine-aws",
+             "--test", "rules", "--test", "points", "--test", "conform", "--test", "copies", "--test", "losses", "--", name]
         r = subprocess.run(c, cwd=copy / "aws", capture_output=True, text=True)
         out = r.stdout + r.stderr
         if "could not compile" in out:
             sys.exit(out[-3000:])
-        if "1 passed" not in out and "1 failed" not in out:
+        if not re.search(r"[1-9]\d* (passed|failed)", out):
             sys.exit(f"no test is called {name}")
-        return "1 failed" not in out
+        return not re.search(r"[1-9]\d* failed", out)
 
     for rule, name, changes in RULES:
         if only not in rule:

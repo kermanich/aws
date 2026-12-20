@@ -148,10 +148,10 @@ async fn own_calls_against_moto() {
     assert_eq!(mine[0].1["kermanich:installation"], "i", "{l}");
     let r = aws.act(&perform(&c, &db, "db", json!({"operation": "reboot"}))).await;
     assert!(matches!(r, Outcome::Done { .. }), "{r:?}");
-    let r = aws.act(&perform(&c, &db, "db", json!({"snapshot": "db-final"}))).await;
+    let r = aws.act(&perform(&c, &db, "db", json!({"delete": "db", "snapshot": "db-final"}))).await;
     assert!(matches!(r, Outcome::Done { .. }), "{r:?}");
     let l = moto.ask(&["look", &key]);
     assert!(l["databases"].as_array().unwrap().is_empty() && l["snapshots"].get("db-final").is_some(), "{l}");
-    let r = aws.act(&perform(&c, &db, "db", json!({"snapshot": "db-final"}))).await;
+    let r = aws.act(&perform(&c, &db, "db", json!({"delete": "db", "snapshot": "db-final"}))).await;
     assert!(matches!(r, Outcome::Done { reading: Some(Reading::NotFound), .. }), "{r:?}");
 }

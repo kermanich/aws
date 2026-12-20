@@ -33,15 +33,33 @@ impl Hand {
         let j = j.ok_or("no answer")?;
         let token = j["ProgressEvent"]["RequestToken"].clone();
         follow(&self.aws, &self.cloud, j).await.map_err(|e| format!("{action} {body}: {e}"))?;
-        let last = self
-            .aws
-            .client
-            .control(&self.cloud, "GetResourceRequestStatus", json!({"RequestToken": token}))
-            .await;
-        Ok(last.map_err(|e| e.to_string())?["ProgressEvent"]["Identifier"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned())
+        let mut n = 0;
+        loop {
+            let ask = json!({"RequestToken": token});
+            match self.aws.client.control(&self.cloud, "GetResourceRequestStatus", ask).await {
+                Ok(j) => return Ok(j["ProgressEvent"]["Identifier"].as_str().unwrap_or_default().to_owned()),
+                Err(_) if n < 5 => tokio::time::sleep(std::time::Duration::from_secs(1 << n)).await,
+                Err(e) => return Err(e.to_string()),
+            }
+            n += 1;
+        }
+    }
+    /// Puts or removes a rule of a role. Stubborn, because a rule that stays locks the role for good.
+    pub async fn rights(&self, action: &str, form: &[(&str, &str)]) -> Result<(), String> {
+        let mut n = 0;
+        loop {
+            match self.aws.client.query(&self.cloud, "iam", action, form).await {
+                Ok(_) => return Ok(()),
+                // An earlier try worked, and only its answer was lost.
+                Err(e) if n > 0 && e.code() == "NoSuchEntity" => return Ok(()),
+                Err(_) if n < 7 => tokio::time::sleep(std::time::Duration::from_secs(1 << n)).await,
+                Err(e) => return Err(format!("{action}: {e}")),
+            }
+            n += 1;
+        }
+    }
+    fn token(&self) -> String {
+        format!("{}-{:016x}", self.run, fastrand::u64(..))
     }
     /// Makes one thing with the mark of this run, and gives its identifier.
     pub async fn make(&self, kind: &str, mut model: Json) -> Result<String, String> {
@@ -58,23 +76,24 @@ impl Hand {
                 *t = json!(all);
             }
         }
-        let token = format!("{}-{:016x}", self.run, fastrand::u64(..));
         self.write(
             "CreateResource",
-            json!({"TypeName": kind, "DesiredState": model.to_string(), "ClientToken": token}),
+            json!({"TypeName": kind, "DesiredState": model.to_string(), "ClientToken": self.token()}),
         )
         .await
     }
     pub async fn edit(&self, kind: &str, id: &str, patch: Json) -> Result<(), String> {
         self.write(
             "UpdateResource",
-            json!({"TypeName": kind, "Identifier": id, "PatchDocument": patch.to_string()}),
+            json!({"TypeName": kind, "Identifier": id, "PatchDocument": patch.to_string(), "ClientToken": self.token()}),
         )
         .await
         .map(drop)
     }
     pub async fn erase(&self, kind: &str, id: &str) -> Result<(), String> {
-        self.write("DeleteResource", json!({"TypeName": kind, "Identifier": id})).await.map(drop)
+        self.write("DeleteResource", json!({"TypeName": kind, "Identifier": id, "ClientToken": self.token()}))
+            .await
+            .map(drop)
     }
     pub async fn get(&self, kind: &str, id: &str) -> Result<Option<Value>, String> {
         for n in 0..6 {

@@ -1,5 +1,7 @@
 //! One test for each rule that protects somebody's account. Each of them has been seen to fail with
 //! its rule switched off; the list is in `CUT3.md`.
+#[path = "common/limit.rs"]
+mod limit;
 use kermanich_aws_sim::Settings;
 use kermanich_aws_trial::{
     Options, Trial,
@@ -9,10 +11,17 @@ use kermanich_aws_wire::{CallError, Request as Sent, Response, Transport};
 use kermanich_control::cloud::{drift::DriftRow, sweep};
 use kermanich_engine_aws::depth::{BUCKET, DATABASE, KEY};
 use kermanich_model::{Answer, Id, Object, Value, value::Map};
-use kermanich_proto::{BoxFuture, client::Request};
+use kermanich_proto::{
+    BoxFuture,
+    client::{Reply, Request},
+    cloud::{CloudReply, CloudRequest},
+};
 use serde_json::{Value as Json, json};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -93,6 +102,77 @@ async fn again(t: &Trial, life: Life) -> Life {
     l
 }
 
+/// After our own delete only readings can lag. Without one, "not found" is doubted for longer.
+#[tokio::test(start_paused = true)]
+async fn only_our_own_delete_makes_not_found_believable_soon() {
+    const ROLE: &str = "AWS::IAM::Role"; // Holds no data, so nobody is asked.
+    let t = trial(15);
+    let sim = t.sim.as_ref().unwrap();
+    let life = t.machine.start();
+    let target = Target::new(&t, "  manage: true\n");
+    let trust = json!({"AssumeRolePolicyDocument": {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "sqs.amazonaws.com"}, "Action": "sts:AssumeRole"}]}});
+    // Many stay, because a person is asked when most of a target goes.
+    let names = ["ours", "theirs"].map(str::to_owned).into_iter().chain((0..18).map(|i| format!("stays{i}")));
+    let labels: Vec<String> = names.map(|n| format!("{ROLE}/{n}")).collect();
+    let all: Vec<(&str, Json)> = labels.iter().map(|l| (l.as_str(), trust.clone())).collect();
+    target.apply(&life, &all).await;
+    life.settled(&target.id, HOUR).await.unwrap();
+    let roles = sim.objects().into_iter().filter(|o| o.kind == ROLE);
+    let theirs: Vec<String> = roles.map(|o| o.id).filter(|id| id.starts_with("theirs")).collect();
+    assert!(theirs.len() == 1 && sim.erase(REGION, ROLE, &theirs[0]));
+    life.apply(&target.files(&all[2..]), "targets/test").await.unwrap();
+    minutes(4).await;
+    let here = |i: usize| life.object(&labels[i]).is_some();
+    assert!(!here(0) && here(1), "ours {}, theirs {}", here(0), here(1));
+    minutes(60).await;
+    assert_eq!(life.view().all_objects().len(), 18);
+}
+/// One file holds at most 1 MiB, and one service can have more than fits.
+#[tokio::test(start_paused = true)]
+async fn an_import_of_many_things_is_split_into_files_that_can_be_read() {
+    let t = trial(14);
+    let sim = t.sim.as_ref().unwrap();
+    const LOGS: &str = "AWS::Logs::LogGroup";
+    for i in 0..1500 {
+        let tags: Vec<Json> =
+            (0..4).map(|k| json!({"Key": format!("k{k}"), "Value": "x".repeat(250)})).collect();
+        sim.make(REGION, LOGS, json!({"LogGroupName": format!("/many/{i:06}"), "Tags": tags})).unwrap();
+    }
+    sim.settings(|s| s.rate = 1000.0);
+    minutes(2).await;
+    let life = t.machine.start();
+    let (place, folder) = (t.machine.place.clone(), "targets/old".to_owned());
+    let ask = Request::Cloud(CloudRequest::Import { place, folder, kinds: vec![LOGS.into()] });
+    let Reply::Cloud(CloudReply::Import(r)) = life.ask(ask).await.unwrap() else { panic!() };
+    assert_eq!((r.imported.len(), r.not_empty.as_slice()), (1500, &[][..]));
+    let logs: Vec<usize> = r.files.iter().filter(|f| f.0.contains("logs")).map(|f| f.1.len()).collect();
+    assert!(logs.len() > 1 && logs.iter().all(|l| *l < 1 << 20), "{logs:?}");
+    let files = r.files.into_iter().map(|(f, t)| (f, t.into_bytes())).collect();
+    life.apply(&files, "targets/old").await.unwrap();
+    assert_eq!(life.view().all_objects().len(), 1500);
+}
+/// The outside identity holds no kind, and a log group and a bucket can have the same name.
+#[tokio::test(start_paused = true)]
+async fn the_same_name_of_another_kind_is_another_thing() {
+    let t = trial(13);
+    let sim = t.sim.as_ref().unwrap();
+    sim.make(REGION, "AWS::S3::Bucket", json!({"BucketName": "both"})).unwrap();
+    sim.make(REGION, "AWS::Logs::LogGroup", json!({"LogGroupName": "both"})).unwrap();
+    minutes(2).await;
+    let life = t.machine.start();
+    let target = Target::new(&t, "  manage: false\n");
+    let bucket = ("AWS::S3::Bucket/one", json!({"_adopt": "both", "BucketName": "both"}));
+    let group = ("AWS::Logs::LogGroup/two", json!({"_adopt": "both", "LogGroupName": "both"}));
+    life.apply(&target.files(std::slice::from_ref(&bucket)), "targets/test").await.unwrap();
+    life.apply(&target.files(&[bucket.clone(), group.clone()]), "targets/test").await.unwrap();
+    minutes(3).await;
+    assert!(life.view().all_objects().iter().all(Object::is_ready));
+    // The same thing twice is still refused.
+    let twice = ("AWS::Logs::LogGroup/three", group.1.clone());
+    let e = life.apply(&target.files(&[bucket, twice]), "targets/test").await.unwrap_err();
+    assert!(e.contains("which is AWS::Logs::LogGroup/two already"), "{e}");
+}
 #[tokio::test(start_paused = true)]
 async fn an_observed_account_is_never_written_to() {
     let t = trial(1);
@@ -359,6 +439,61 @@ async fn operations_do_what_they_say() {
     assert!(k.model["_gone_at"].is_null(), "{} {ops:?}", said(&o, "Ready"));
 }
 
+/// Creates never arrive, and nobody says so.
+struct NoCreates(Arc<dyn Transport>, AtomicBool);
+impl Transport for NoCreates {
+    fn send(&self, host: String, r: Sent) -> BoxFuture<'_, Result<Response, CallError>> {
+        let create = r.header("x-amz-target").is_some_and(|t| t.ends_with(".CreateResource"));
+        if create && self.1.load(Relaxed) {
+            return Box::pin(async { Err(CallError::NoAnswer("the connection was closed".into())) });
+        }
+        self.0.send(host, r)
+    }
+    fn is_simulation(&self) -> bool {
+        true
+    }
+}
+/// Records carry no mark. After 36 hours AWS has forgotten our token, so a record with the right name
+/// can be anybody's, and only a person knows.
+#[tokio::test(start_paused = true)]
+async fn something_without_a_mark_is_never_taken_over_unasked() {
+    const RECORD: &str = "AWS::Route53::RecordSet";
+    for ours in [false, true] {
+        let mut t = trial(16);
+        let deaf = Arc::new(NoCreates(t.machine.transport.clone(), AtomicBool::new(true)));
+        t.machine.transport = deaf.clone();
+        let sim = t.sim.clone().unwrap();
+        let zone = sim.make(REGION, "AWS::Route53::HostedZone", json!({"Name": "a.example."})).unwrap();
+        let record = |to: &str| json!({"HostedZoneId": zone, "Name": "www.a.example.", "Type": "A", "TTL": "60", "ResourceRecords": [to]});
+        let target = Target::new(&t, "  manage: true\n");
+        let life = t.machine.start();
+        let label = format!("{RECORD}/www");
+        target.apply(&life, &[(&label, record("10.0.0.1"))]).await;
+        minutes(5).await;
+        drop(life);
+        sim.make(REGION, RECORD, record("10.9.9.9")).unwrap();
+        deaf.1.store(false, Relaxed);
+        tokio::time::sleep(40 * HOUR).await;
+        let life = t.machine.start();
+        minutes(60).await;
+        let o = life.object(&label).unwrap();
+        let there = || {
+            sim.objects().into_iter().find(|o| o.kind == RECORD && o.model["Type"] == "A").unwrap().model["ResourceRecords"][0].clone()
+        };
+        assert_eq!(there(), json!("10.9.9.9"), "{}", said(&o, "Ready"));
+        assert!(said(&o, "Ready").contains("is-ours"), "{}", said(&o, "Ready"));
+        let question = life.view().operations(&o.id)[0].id.clone();
+        let choice = if ours { "it-is-ours" } else { "it-is-not" };
+        life.ask(Request::Answer { question, choice: choice.into() }).await.unwrap();
+        minutes(60).await;
+        let o = life.object(&label).unwrap();
+        // Also as ours it is not overwritten: what differs is drift, and that is only reported.
+        assert_eq!(there(), json!("10.9.9.9"), "{}", said(&o, "Ready"));
+        assert_eq!(o.is_ready(), ours, "{}", said(&o, "Ready"));
+        assert_eq!(said(&o, "Ready").contains("Drifted"), ours, "{}", said(&o, "Ready"));
+    }
+}
+
 /// Says that it is the real AWS, and notes what would have been sent there.
 struct LooksReal(Arc<dyn Transport>, Arc<Mutex<Vec<String>>>);
 impl Transport for LooksReal {
@@ -426,7 +561,8 @@ async fn without_a_credential_nothing_is_known_and_nothing_happens() {
 #[tokio::test(start_paused = true)]
 #[ignore = "takes minutes"]
 async fn a_day_with_very_many_objects() {
-    let many: usize = std::env::var("KERMANICH_MANY").map_or(100_000, |n| n.parse().unwrap());
+    // 100,000 objects take 5 GB of memory, because account, log and store live in this one process.
+    let many: usize = std::env::var("KERMANICH_MANY").map_or(20_000, |n| n.parse().unwrap());
     let clock = std::time::Instant::now();
     let said = |what: &str| eprintln!("{:>6.0} s  {what}", clock.elapsed().as_secs_f64());
     let t = trial(12);
@@ -496,7 +632,12 @@ async fn a_day_with_very_many_objects() {
             !found
         });
     }
-    let calls = sim.log().len() - calls;
+    let log = sim.log();
+    let (calls, limit) = (log.len() - calls, t.machine.world.now() - 25 * 3_600_000);
+    // Not only the changed ones: every single object was looked at within the last day.
+    let seen = log.iter().filter(|e| e.at > limit && e.kind == LOGS).map(|e| e.identifier.as_str());
+    let seen = seen.collect::<std::collections::HashSet<_>>().len();
+    assert_eq!(seen, many, "some objects were not read for more than 25 hours");
     said(&format!(
         "{changed} changes in a day, all found, the slowest after {:.1} h. {:.2} calls a second",
         slowest as f64 / 3.6e6,

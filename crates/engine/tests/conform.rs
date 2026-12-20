@@ -55,7 +55,8 @@ impl kermanich_conform::World for Account<'_> {
 }
 
 async fn conforms(kind: &str, spec: Json, change: Json, world: impl Fn(&World) -> (Json, Json)) {
-    for seed in 1..=3 {
+    // Slow without optimisation, above all for databases.
+    for seed in 1..=if cfg!(debug_assertions) { 1 } else { 3 } {
         let w = World::new(Settings { seed, ..Settings::default() });
         let (a, b) = world(&w);
         let merge = |x: &Json, y: Json| {

@@ -354,8 +354,9 @@ impl Trial {
         let rules = json!([{"op": "add", "path": "/SecurityGroupIngress", "value": [{"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "CidrIp": "0.0.0.0/0"}]}]);
         h.edit(GROUP, &gid, rules).await?;
         // A new start looks at everything. Without it the next daily look would see the same.
+        // It must not come before readings show the change, or it sees the old state and is content.
         drop(life);
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
         let life = self.machine.start();
         let seen = life
             .until("drift", HOUR, |v| {
@@ -406,12 +407,18 @@ impl Trial {
             if plan.lines.is_empty() {
                 return Err(format!("round {i} planned nothing"));
             }
-            // Rules that delete objects need a person. Nothing else here does.
-            let files = format!("{}/files", depth::BUCKET);
+            // Two changes here can lose data and need a person: rules that delete objects, and the queue
+            // that messages move to. For anything else nobody signs, so the test would stop.
             tokio::time::sleep(Duration::from_secs(60)).await;
-            let asked = life.permit(&files).await?;
-            if asked.iter().any(|o| !o.loses.join(" ").contains("rules delete")) {
-                return Err(format!("round {i} asks for more than the lifecycle rule: {asked:?}"));
+            let risky = [
+                (format!("{}/files", depth::BUCKET), "rules delete"),
+                (format!("{QUEUE}/orders"), "move to the other queue"),
+            ];
+            for (label, loss) in &risky {
+                let asked = life.permit(label).await?;
+                if asked.iter().any(|o| !o.loses.join(" ").contains(loss)) {
+                    return Err(format!("round {i} asks for more than expected: {asked:?}"));
+                }
             }
             life.settled(&shop.id, 3 * HOUR).await?;
             for l in plan.lines.iter().filter(|l| !l.path.is_empty() && l.action != Action::None) {
@@ -436,6 +443,13 @@ impl Trial {
                 })
                 .collect();
             if !bad.is_empty() {
+                // What was called since then, for whoever has to find out why.
+                if let Some(s) = &self.sim {
+                    for e in s.log().iter().rev().filter(|e| e.action != "GetResourceRequestStatus").take(250)
+                    {
+                        eprintln!("{} {} {} {} {}", e.at, e.action, e.status, e.kind, e.identifier);
+                    }
+                }
                 return Err(format!("after round {i}: {bad:?} are not as planned"));
             }
         }
@@ -523,11 +537,7 @@ impl Trial {
         let deny = json!({"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Action": "*", "Resource": "*"}]}).to_string();
         let c = &self.hand;
         let name = [("RoleName", role.as_str()), ("PolicyName", "trial-deny")];
-        c.aws
-            .client
-            .query(&c.cloud, "iam", "PutRolePolicy", &[name[0], name[1], ("PolicyDocument", &deny)])
-            .await
-            .map_err(|e| e.to_string())?;
+        c.rights("PutRolePolicy", &[name[0], name[1], ("PolicyDocument", &deny)]).await?;
         let r = async {
             tokio::time::sleep(Duration::from_secs(15)).await;
             shop.set("AWS::SQS::Queue/orders", "DelaySeconds", json!(17));
@@ -553,8 +563,7 @@ impl Trial {
             .await
         }
         .await;
-        let undo =
-            c.aws.client.query(&c.cloud, "iam", "DeleteRolePolicy", &name).await.map_err(|e| e.to_string());
+        let undo = c.rights("DeleteRolePolicy", &name).await;
         let (shown, _) = (r?, undo?);
         if life.of(&shop.id).len() != shop.specs.len() {
             return Err("objects were lost while the rights were missing".into());
@@ -611,7 +620,13 @@ impl Trial {
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
-        if self.hand.get(depth::DATABASE, &id).await?.is_some() {
+        // Readings lag, so what is gone can still show up for a while. What is alive stays.
+        let gone = tokio::time::Instant::now();
+        while self.hand.get(depth::DATABASE, &id).await?.is_some() {
+            if gone.elapsed() < Duration::from_secs(120) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
             return Err("the object is gone here, and the instance still exists".into());
         }
         let mut new: Vec<String> = vec![];

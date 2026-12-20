@@ -1,6 +1,6 @@
 # aws, build 3: the first cloud
 
-Status: scope, interfaces and final test are fixed, 2026-12-19. Details follow from `LESSONS2.md`.
+Status: built in the night of 2026-12-20 against a simulation. **No type is verified**, because that needs a real account: see `CUT3.md`. Deviations are in section 11.
 
 One engine for AWS. Broad coverage comes from Cloud Control, which handles 1,861 of 1,957 types in the same way. Depth comes type by type.
 
@@ -95,3 +95,32 @@ One agent for 8 hours, a second one from hour 4 for verified types. Real AWS fro
 **Never cut:** final tests 1, 4 and 5.
 
 Size: 6,000–8,000 lines including tests *(estimate)*. Cost at AWS: a few dollars a day while tests run, if everything is deleted afterwards *(estimate)*.
+
+## 11. As built
+
+| Spec | Built |
+|---|---|
+| The AWS SDK for Rust | an own small client, so that tokens, repeats and errors are ours alone |
+| 10 verified types | 10 types in depth with maturity `simulated` |
+| `NeedsReplacement` when AWS refuses | built. For the ten types the plan knows before |
+| Known quotas | cut |
+| Test objects by Terraform and by hand | by a "hand" that calls the services directly. Terraform was not used |
+| Test row | written and read by a Lambda function inside the private network, so the database stays private |
+| — | added: at most 4 open databases in an account (`KERMANICH_AWS_MOST`) |
+| Signing in steps 5 and 8 | real signed approvals since the merge with build 2, with a software key that belongs to the test |
+| — | added: a change in place of a type that holds data asks a person, unless somebody has looked at that property (`HARMLESS` in `engine/src/depth.rs`). Names such as `Lifecycle`, `Retention` or `Backup` ask in every type |
+| — | added: after a lost create, something with the right name and without our mark becomes ours only if a person says so. It concerns types without tags, such as DNS records, once AWS has forgotten our token after 36 hours |
+| — | added: a replacement counts as applied only when the new object exists |
+
+**Prior art read** (reading only, nothing ported):
+
+| Read | What came of it |
+|---|---|
+| `tf-aws` `2e4ba701`: `ForceNew` of the ten types in `ec2/vpc_.go`, `ec2/vpc_subnet.go`, `ec2/vpc_security_group.go`, `iam/role.go`, `kms/key.go`, `s3/bucket.go`, `sqs/queue.go`, `route53/record.go`, `rds/subnet_group.go`, `rds/instance.go`, compared with the schemas | `KMS::Key` marks nothing as fixed, although `KeySpec`, `KeyUsage`, `MultiRegion` and `Origin` can never change. The provider makes a new key; we refuse, as CloudFormation does, so that nobody loses a key by editing a field |
+| | a database's `AvailabilityZone` and `Engine`, and restoring from a snapshot: the provider replaces, we try in place because the schema says "depends". The plan line is marked as estimated |
+| `tf-aws`, `rds/instance.go`, lines 2488–2580, the delete | it switches off deletion protection by itself, and after an import it skips the final snapshot. We do neither |
+| `tf-awscc` `4578184e`, `internal/provider/all_schemas.hcl` | 64 types have no resource there, nearly all because of limits of its code generator (recursion, two names that become one). None of that applies to types as data. About 17 types were withdrawn by AWS and still have a schema: they answer "type not found", which an import only reports |
+| `kcc` `c49d1c67`, `pkg/lease/leaser/leaser.go` | "No protections are made for race conditions: the last writer will win." So our mark says whose an object is, and is no lock |
+| `aws/api-models-aws` `fb6d69ae` | wire formats, errors, and the sentences named in `crates/sim/SOURCES.md` |
+
+From RDS's own text came one more rule: a read replica or a member of a cluster can only be deleted *without* a last snapshot. The plan says so, and the engine first asks RDS whether it still is one.

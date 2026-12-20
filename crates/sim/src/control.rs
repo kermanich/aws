@@ -290,7 +290,12 @@ fn write(
                 let mut plain = new.clone();
                 given.iter().for_each(|k| drop(plain.as_object_mut().map(|m| m.remove(k))));
                 schema::check(schema, schema, &plain, "").map_err(bad)?;
-                let fixed = schema::paths(schema, "createOnlyProperties");
+                let mut fixed = schema::paths(schema, "createOnlyProperties");
+                if kind == "AWS::KMS::Key" {
+                    // Not marked in the schema, but its text: "the update request fails".
+                    let more = ["KeySpec", "KeyUsage", "MultiRegion", "Origin"];
+                    fixed.extend(more.map(|k| vec![k.to_owned()]));
+                }
                 let fixed = fixed.iter().find(|f| !types::same_fixed(schema, f, &now, &new));
                 if let Some(k) = only.first() {
                     p.result = Err(("InvalidRequest".into(), format!("{k} is read-only")));

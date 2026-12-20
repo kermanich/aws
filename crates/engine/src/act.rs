@@ -105,7 +105,7 @@ impl Aws {
             let Ok(patch) = patch.to_json() else { return unclear("the patch cannot be written as JSON") };
             let body = json!({"TypeName": p.subject.object.kind, "Identifier": target, "PatchDocument": patch.to_string()});
             self.write(p, c, "UpdateResource", body).await
-        } else if r.get("snapshot").is_some() {
+        } else if r.get("delete").is_some() && p.subject.object.kind == depth::DATABASE {
             self.delete_database(p, c, target).await
         } else if r.get("delete").is_some() {
             let body = json!({"TypeName": p.subject.object.kind, "Identifier": target});
@@ -489,7 +489,8 @@ impl Aws {
     /// Through RDS itself, because Cloud Control would delete without a last snapshot.
     async fn delete_database(&self, p: &Perform, c: &InCloud, id: &str) -> Outcome {
         let last = p.call.request.get("snapshot").and_then(Value::as_text).unwrap_or_default();
-        if last.is_empty() {
+        let copy = p.call.request.get("copy").and_then(Value::as_bool) == Some(true);
+        if last.is_empty() != copy {
             return unclear("the request names no last snapshot");
         }
         match self.client.query(c, "rds", "DescribeDBInstances", &[("DBInstanceIdentifier", id)]).await {
@@ -500,14 +501,28 @@ impl Aws {
             Ok(x) if x.find("DBInstanceStatus").is_some_and(|s| s.value == "deleting") => {
                 return Outcome::Done { handle: p.call.target.clone(), reading: None };
             }
-            Ok(_) => {}
+            // What RDS says now counts, not what a file says: a replica can have been promoted, and then
+            // this is the only place where its data is.
+            Ok(x) => {
+                let told = |k: &str| x.find(k).is_some_and(|v| !v.value.is_empty());
+                let really = told("ReadReplicaSourceDBInstanceIdentifier") || told("DBClusterIdentifier");
+                if copy && !really {
+                    let f = Fault::new("NotACopy", "its file says that the data also lives elsewhere, and RDS says that it does not")
+                        .fix("remove SourceDBInstanceIdentifier or DBClusterIdentifier from its file. Then it is deleted with a last snapshot");
+                    return Outcome::Refused { fault: f, permanent: true };
+                }
+            }
         }
-        let f = [
-            ("DBInstanceIdentifier", id),
-            ("FinalDBSnapshotIdentifier", last),
-            ("SkipFinalSnapshot", "false"),
-            ("DeleteAutomatedBackups", "true"),
-        ];
+        let mut f = vec![("DBInstanceIdentifier", id)];
+        if copy {
+            f.push(("SkipFinalSnapshot", "true"));
+        } else {
+            f.extend([
+                ("FinalDBSnapshotIdentifier", last),
+                ("SkipFinalSnapshot", "false"),
+                ("DeleteAutomatedBackups", "true"),
+            ]);
+        }
         match self.client.query(c, "rds", "DeleteDBInstance", &f).await {
             // It takes minutes. The object keeps its handle, and readings show when it is gone.
             Ok(_) => Outcome::Done { handle: p.call.target.clone(), reading: None },

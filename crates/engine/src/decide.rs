@@ -16,6 +16,10 @@ use kermanich_proto::{
 const RECHECK: u32 = 71_000;
 /// Longest time until a reading shows a change. AWS names no limit; nothing we read about takes longer.
 const LAG_MS: u64 = 60_000;
+fn lag_ms<'a>(mut changed: impl Iterator<Item = &'a str>) -> u64 {
+    // SetQueueAttributes: "up to 60 seconds for most of the attributes", and up to 15 minutes for this.
+    if changed.any(|k| k == "MessageRetentionPeriod") { 900_000 } else { LAG_MS }
+}
 
 /// `123456789012/eu-north-1/vpc-1`
 pub fn handle(c: &InCloud, identifier: &str) -> String {
@@ -280,6 +284,13 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
     }
 
     // The new one exists. The old one goes as soon as nobody uses it any more.
+    if let Some(new) = m.new.take()
+        && m.old.as_deref() != Some(handle)
+    {
+        m.pairs.clear();
+        m.open.clear();
+        m.applied = new;
+    }
     if let Some(old) = m.old.clone() {
         if old == handle || s.done.iter().any(|x| x.step == "remove-old") {
             m.old = None;
@@ -340,9 +351,7 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
             return Ok(remove(s, d, "replace-remove", handle, seconds(&c.delete)));
         }
         m.old = Some(handle.into());
-        m.pairs.clear();
-        m.open.clear();
-        m.applied = now;
+        m.new = Some(now);
         return create(s, d, c, &want, "replace-create", seconds(&c.create));
     }
 
@@ -378,7 +387,10 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
         let done = s.done.iter().rev().find(|x| x.step == step).map(|x| x.at);
         match done {
             // AWS agreed, and the reading may be older than that.
-            Some(at) if (!mine.is_empty() || fix) && s.now < at + LAG_MS => {
+            Some(at)
+                if (!mine.is_empty() || fix)
+                    && s.now < at + lag_ms(props.iter().map(|(k, _)| k.as_str())) =>
+            {
                 return Ok(wait(5, "AWS has accepted the change, and readings do not show it yet"));
             }
             // Once is enough for what was ordered. Somebody can undo the rest at any time, and the core
@@ -430,7 +442,9 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
         remember(d, m, x);
     }
     let others: Vec<&Diff> = others.into_iter().filter(|x| x.certain).collect();
-    let late = s.done.iter().map(|x| x.at).max().is_some_and(|at| s.now < at + LAG_MS) && m.applied != now;
+    let late =
+        s.done.iter().map(|x| x.at).max().is_some_and(|at| s.now < at + lag_ms(all.iter().map(|x| x.top())))
+            && m.applied != now;
     m.applied = now;
     n.drift = others.iter().map(|x| drift(x, correctable(d, &o.kind, x))).collect();
     n.drift.extend(opened(d, &want, real, m));
@@ -631,6 +645,10 @@ fn remove(s: &Subject, d: &Definition, step: &str, handle: &str, seconds: u32) -
     let id = identifier(handle);
     let mut request = vec![("delete", Value::text(id))];
     let loss = match kind {
+        depth::DATABASE if let Some(what) = depth::copy_of(&s.object.spec) => {
+            request.push(("copy", Value::Bool(true)));
+            Loss::Named(format!("the database {id}: {what}. AWS makes no last snapshot of it"))
+        }
         depth::DATABASE => {
             // The name follows from the object and the spec, so a second try names the same snapshot.
             let last = final_snapshot(id, &format!("{}{}", s.object.id, s.object.spec_version));

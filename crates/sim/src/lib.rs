@@ -20,7 +20,7 @@ use kermanich_proto::BoxFuture;
 pub use patch::apply as apply_patch;
 use serde_json::{Value as Json, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -53,6 +53,8 @@ pub struct Settings {
     pub databases: usize,
     /// Refuse signatures that are more than 15 minutes off. Not possible with a fast clock.
     pub check_time: bool,
+    /// So many of the last calls are remembered.
+    pub log: usize,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -70,6 +72,7 @@ impl Default for Settings {
             partial: 0.0,
             databases: 40,
             check_time: false,
+            log: 1_000_000,
         }
     }
 }
@@ -135,7 +138,7 @@ pub(crate) struct World {
     rows: BTreeMap<String, Json>,
     queue_gone: HashMap<(String, String), u64>,
     buckets_tokens: HashMap<(String, String), (f64, u64)>,
-    pub log: Vec<Entry>,
+    pub log: VecDeque<Entry>,
 }
 
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -212,7 +215,7 @@ impl Aws {
             rows: BTreeMap::new(),
             queue_gone: HashMap::new(),
             buckets_tokens: HashMap::new(),
-            log: vec![],
+            log: VecDeque::new(),
         };
         Aws { world: Arc::new(Mutex::new(world)), clock: Arc::new(clock) }
     }
@@ -279,7 +282,7 @@ impl Aws {
         self.with(|w, _| w.objects.values().cloned().collect())
     }
     pub fn log(&self) -> Vec<Entry> {
-        self.with(|w, _| w.log.clone())
+        self.with(|w, _| w.log.iter().cloned().collect())
     }
     /// Puts a row into a database, and a file into a bucket.
     pub fn put_row(&self, database: &str, row: Json) {
@@ -310,11 +313,6 @@ impl World {
     fn advance(&mut self, now: u64) {
         control::finish(self, now);
         rds::due(self, now);
-        for o in self.objects.values_mut() {
-            if o.before.as_ref().is_some_and(|(_, until)| *until <= now) {
-                o.before = None;
-            }
-        }
         self.gone.retain(|g| g.list_until > now || g.read_until > now);
     }
     pub(crate) fn chance(&mut self, p: f64) -> bool {
@@ -346,7 +344,11 @@ impl World {
                 (Answer::Json("", Json::Null), Some(f))
             }
         };
-        self.log.push(entry);
+        self.log.push_back(entry);
+        // Simulated time costs nothing, so a program that never ends would fill the memory with this.
+        if self.log.len() > self.set.log {
+            self.log.pop_front();
+        }
         let id = format!("{:032x}", self.rng.u128(..));
         let response = match body {
             Some(f) => write_error(&api, r, &f, &id),

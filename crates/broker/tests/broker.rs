@@ -55,6 +55,15 @@ async fn what_cannot_be_lent_says_why() {
     assert!(lend(&b, "123456789012", Role::Reader).await.unwrap_err().starts_with("RoleRefused"));
     assert!(lend(&b, "999999999999", Role::Reader).await.unwrap_err().starts_with("UnknownAccount"));
 }
+/// A slip in accounts.yaml: the role named for one account belongs to another one.
+#[tokio::test]
+async fn a_role_that_leads_to_another_account_is_not_lent() {
+    let (mut b, _) = set_up("arn:aws:iam::123456789012:role/r");
+    assert!(lend(&b, "123456789012", Role::Reader).await.is_ok());
+    let a = b.accounts.remove("123456789012").unwrap();
+    b.accounts.insert("210987654321".into(), a);
+    assert!(lend(&b, "210987654321", Role::Reader).await.unwrap_err().starts_with("OtherAccount"));
+}
 #[test]
 fn settings_that_would_let_a_plan_write() {
     let read = |t: &str| accounts("f", t.as_bytes()).unwrap_err();

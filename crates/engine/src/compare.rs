@@ -38,6 +38,9 @@ pub struct Memory {
     pub open: BTreeMap<String, Value>,
     /// The object that a new one has replaced and that still has to go.
     pub old: Option<String>,
+    /// What the new object is made with. It counts as applied only when that object exists: the
+    /// create can be turned away, and then nothing has changed.
+    pub new: Option<BTreeMap<String, String>>,
     /// A change that was sent, by its step, and when it was first seen as done.
     pub since: Option<(String, u64)>,
 }

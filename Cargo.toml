@@ -22,6 +22,8 @@ kermanich-engine-aws = { path = "crates/engine" }
 kermanich-aws-broker = { path = "crates/broker" }
 kermanich-aws-empty = { path = "crates/empty" }
 # The final test runs a whole core inside itself. Nothing that is shipped needs these two.
+kermanich-sign = { path = "../sdk/crates/sign" }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize", "alloc"] }
 kermanich-control = { path = "../core/crates/control" }
 kermanich-store = { path = "../core/crates/store" }
 serde = { version = "1", features = ["derive"] }

@@ -1,5 +1,6 @@
 //! The simulation against AWS's own client, and the behaviour that a client cannot show.
 use kermanich_aws_sim::{Aws, Settings, http::serve};
+use kermanich_aws_wire::Request;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -27,4 +28,24 @@ async fn the_client_of_aws_understands_it() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(aws.log().len() > 100, "the client has really called the simulation");
+}
+
+#[tokio::test]
+async fn only_the_last_calls_are_remembered() {
+    let aws = Aws::new(Settings { log: 100, ..Settings::default() }, || 1_790_000_000_000);
+    for i in 0..250 {
+        let r = Request { body: format!("Action=N{i}").into_bytes(), ..form() };
+        aws.handle(&r).unwrap();
+    }
+    let log = aws.log();
+    assert_eq!((log.len(), log[0].action.as_str(), log[99].action.as_str()), (100, "N150", "N249"));
+}
+/// Without a signature, so it is refused, and noted.
+fn form() -> Request {
+    Request {
+        method: "POST".into(),
+        path: "/".into(),
+        headers: vec![("content-type".into(), "application/x-www-form-urlencoded".into())],
+        ..Request::default()
+    }
 }

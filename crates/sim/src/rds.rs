@@ -321,10 +321,15 @@ fn instance(w: &World, o: &Object, now: u64) -> Xml {
         "AvailabilityZone",
         "StorageEncrypted",
         "PubliclyAccessible",
+        "DBClusterIdentifier",
     ] {
         if !m[k].is_null() {
             x.children.push(Xml::leaf(k, show(&m[k])));
         }
+    }
+    if !m["SourceDBInstanceIdentifier"].is_null() {
+        let of = show(&m["SourceDBInstanceIdentifier"]);
+        x.children.push(Xml::leaf("ReadReplicaSourceDBInstanceIdentifier", of));
     }
     x.children.push(Xml::leaf("DBInstanceStatus", status(w, o, now)));
     if m["Endpoint"].is_object() {
@@ -464,6 +469,17 @@ pub(crate) fn call(w: &mut World, c: &Call) -> Result<Answer, Fail> {
                             400,
                             "InvalidParameterCombination",
                             "FinalDBSnapshotIdentifier is required unless SkipFinalSnapshot is specified.",
+                        );
+                    }
+                    // DeleteDBInstance: "If you delete a read replica or an RDS Custom instance, you must enable
+                    // this setting." The same holds for members of a cluster.
+                    let copy = !o.model["SourceDBInstanceIdentifier"].is_null()
+                        || !o.model["DBClusterIdentifier"].is_null();
+                    if copy && !last.is_empty() {
+                        return fail(
+                            400,
+                            "InvalidParameterCombination",
+                            "FinalDBSnapshotIdentifier can not be specified when deleting a replica instance",
                         );
                     }
                     let mut saved = 0;
@@ -634,12 +650,18 @@ pub(crate) fn secret(w: &mut World, c: &Call) -> Result<Answer, Fail> {
 
 /// Databases and keys whose time has come.
 pub(crate) fn due(w: &mut World, now: u64) {
-    let all: Vec<(String, String, String)> = w
-        .objects
-        .iter()
-        .filter(|(_, o)| o.model["_gone_at"].as_u64().is_some_and(|t| t <= now))
-        .map(|(k, _)| k.clone())
-        .collect();
+    let mut all = vec![];
+    // Region by region and only these kinds, because this runs at every call and there can be 100,000
+    // other things.
+    let mut region = w.objects.keys().next().map(|k| k.0.clone());
+    while let Some(r) = region {
+        for kind in [DATABASE, types::KEY] {
+            let due = w.of(&r, kind).filter(|o| o.model["_gone_at"].as_u64().is_some_and(|t| t <= now));
+            all.extend(due.map(|o| (r.clone(), kind.to_owned(), o.id.clone())));
+        }
+        let next = (r + "\0", String::new(), String::new());
+        region = w.objects.range(next..).next().map(|(k, _)| k.0.clone());
+    }
     for (r, k, id) in all {
         w.drop_object(&r, &k, &id, now);
     }

@@ -107,7 +107,8 @@ impl World {
         self.objects.get_mut(&(region.to_owned(), kind.to_owned(), id.to_owned()))
     }
     pub fn of<'a>(&'a self, region: &'a str, kind: &'a str) -> impl Iterator<Item = &'a Object> {
-        self.objects.values().filter(move |o| o.kind == kind && o.region == region)
+        let first = (region.to_owned(), kind.to_owned(), String::new());
+        self.objects.range(first..).map(|(_, o)| o).take_while(move |o| o.kind == kind && o.region == region)
     }
     /// What a reader sees now, which can be a little old.
     pub fn seen(&self, region: &str, kind: &str, id: &str, now: u64) -> Option<&Json> {

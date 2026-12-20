@@ -1,5 +1,5 @@
 //! What schemas do not say about single types: ways to lose data, names that block a replacement,
-//! things that AWS made itself, and things that cost money. Checked against `tf-aws` 2e4ba701; see
+//! things that AWS made itself, and things that cost money. Compared with `tf-aws` 2e4ba701; see
 //! `spec3.md`, "Prior art read".
 use crate::compare::Diff;
 use kermanich_model::{Loss, Value};
@@ -33,41 +33,124 @@ fn number(v: &Value) -> Option<i64> {
 fn yes(v: &Value) -> bool {
     v.as_bool() == Some(true) || v.as_text() == Some("true")
 }
-/// What a change in place destroys.
 /// The whole property, or only its `Status`.
 fn versions(v: &Value) -> bool {
     v.as_text().or_else(|| v.get("Status")?.as_text()) == Some("Enabled")
 }
+/// Properties of types that hold data whose change destroys none of it, whatever the new value is.
+/// Somebody has looked at each of them. What is not here counts as a loss.
+const HARMLESS: &[(&str, &[&str])] = &[
+    (
+        DATABASE,
+        &[
+            "AllocatedStorage",
+            "AutoMinorVersionUpgrade",
+            "CopyTagsToSnapshot",
+            "DBInstanceClass",
+            "DBParameterGroupName",
+            "EnableCloudwatchLogsExports",
+            "EnablePerformanceInsights",
+            "Iops",
+            "ManageMasterUserPassword",
+            "MasterUserPassword",
+            "MaxAllocatedStorage",
+            "MonitoringInterval",
+            "MultiAZ",
+            "PreferredBackupWindow",
+            "PreferredMaintenanceWindow",
+            "PubliclyAccessible",
+            "StorageThroughput",
+            "StorageType",
+            "VPCSecurityGroups",
+        ],
+    ),
+    (
+        BUCKET,
+        &[
+            "AccelerateConfiguration",
+            "BucketEncryption",
+            "CorsConfiguration",
+            "LoggingConfiguration",
+            "MetricsConfigurations",
+            "NotificationConfiguration",
+            "OwnershipControls",
+            "PublicAccessBlockConfiguration",
+        ],
+    ),
+    (KEY, &["EnableKeyRotation", "Enabled", "RotationPeriodInDays"]),
+    (
+        "AWS::SQS::Queue",
+        &[
+            "DelaySeconds",
+            "MaximumMessageSize",
+            "ReceiveMessageWaitTimeSeconds",
+            "RedriveAllowPolicy",
+            "VisibilityTimeout",
+        ],
+    ),
+    ("AWS::DynamoDB::Table", &["BillingMode", "ProvisionedThroughput", "TableClass"]),
+];
+/// Such a name means that something is deleted after a time, or that a backup ends. In any type.
+const DELETES: &[&str] = &["Lifecycle", "Retention", "TimeToLive", "Expir", "Backup", "Recovery"];
+
+/// What a change in place destroys. Nothing only if somebody has looked at it: a list of known losses
+/// would let pass whatever AWS adds.
 pub fn loses(kind: &str, d: &Diff) -> Loss {
     let named = |s: &str| Loss::Named(s.into());
-    let smaller = || number(&d.wanted).is_none_or(|w| number(&d.found).is_some_and(|f| w < f));
-    match (kind, d.top()) {
-        (DATABASE | "AWS::RDS::DBCluster", "BackupRetentionPeriod") if smaller() => {
+    let (top, definition) = (d.top(), kermanich_types::get(kind));
+    let tags = definition.and_then(|d| d.cloud.as_deref()).map(|c| c.tags.property.as_str());
+    if top == "Description" || !top.is_empty() && Some(top) == tags {
+        return Loss::Nothing;
+    }
+    // Of a number that says how long something is kept, only a smaller one deletes.
+    let kept_longer = matches!((number(&d.wanted), number(&d.found)), (Some(w), Some(f)) if w >= f);
+    match (kind, top) {
+        (_, "DeletionProtection" | "DeletionProtectionEnabled") => {
+            if yes(&d.wanted) || !yes(&d.found) {
+                Loss::Nothing
+            } else {
+                named("the protection against being deleted")
+            }
+        }
+        (DATABASE | "AWS::RDS::DBCluster", "BackupRetentionPeriod")
+        | ("AWS::SQS::Queue", "MessageRetentionPeriod")
+        | ("AWS::Kinesis::Stream", "RetentionPeriodHours")
+        | ("AWS::Logs::LogGroup", "RetentionInDays")
+            if kept_longer =>
+        {
+            Loss::Nothing
+        }
+        // Without a number a log group keeps everything.
+        ("AWS::Logs::LogGroup", "RetentionInDays") if d.wanted == Value::Null => Loss::Nothing,
+        (DATABASE | "AWS::RDS::DBCluster", "BackupRetentionPeriod") => {
             named("backups that are older than the new, shorter window")
         }
-        (_, "DeletionProtection" | "DeletionProtectionEnabled") if yes(&d.found) && !yes(&d.wanted) => {
-            named("the protection against being deleted")
+        ("AWS::SQS::Queue", "MessageRetentionPeriod") => {
+            named("messages that are older than the new, shorter time")
         }
-        (BUCKET, "VersioningConfiguration") if versions(&d.found) && !versions(&d.wanted) => {
+        // SQS: in the other queue a message keeps its age.
+        ("AWS::SQS::Queue", "RedrivePolicy") => named(
+            "possibly messages: after too many tries they move to the other queue, which may keep them for a shorter time",
+        ),
+        ("AWS::Kinesis::Stream", "RetentionPeriodHours") => {
+            named("records that are older than the new, shorter time")
+        }
+        ("AWS::Logs::LogGroup", "RetentionInDays") => {
+            named("log entries that are older than the new, shorter time")
+        }
+        (BUCKET, "VersioningConfiguration") if versions(&d.wanted) || !versions(&d.found) => Loss::Nothing,
+        (BUCKET, "VersioningConfiguration") => {
             named("the older versions of everything that is overwritten from now on")
         }
         // Nobody can say which of two sets of rules deletes more, so every change counts.
         (BUCKET, "LifecycleConfiguration") => named("objects that the changed rules delete"),
         (BUCKET, "ObjectLockConfiguration") => named("the protection of objects against being deleted"),
-        ("AWS::SQS::Queue", "MessageRetentionPeriod") if smaller() => {
-            named("messages that are older than the new, shorter time")
+        _ if HARMLESS.iter().any(|(k, all)| *k == kind && all.contains(&top)) => Loss::Nothing,
+        _ if DELETES.iter().any(|w| top.contains(w)) => {
+            named(&format!("possibly data: `{top}` can decide what is deleted, or which backups are kept"))
         }
-        ("AWS::Kinesis::Stream", "RetentionPeriodHours") if smaller() => {
-            named("records that are older than the new, shorter time")
-        }
-        ("AWS::Logs::LogGroup", "RetentionInDays") if d.found == Value::Null || smaller() => {
-            named("log entries that are older than the new, shorter time")
-        }
-        ("AWS::DynamoDB::Table", "TimeToLiveSpecification") => named("items that the changed rule deletes"),
-        ("AWS::DynamoDB::Table", "PointInTimeRecoverySpecification") if !yes(&d.wanted) => {
-            named("the backups of the last 35 days")
-        }
-        _ => Loss::Nothing,
+        _ if definition.is_some_and(|d| !d.holds_data) => Loss::Nothing,
+        _ => named(&format!("possibly data: nobody has looked at what a change of `{top}` does")),
     }
 }
 /// Refuse at once what AWS would only refuse after a while, or never repair.
@@ -75,8 +158,21 @@ pub fn never(kind: &str, d: &Diff) -> Option<&'static str> {
     let smaller = matches!((number(&d.wanted), number(&d.found)), (Some(w), Some(f)) if w < f);
     match (kind, d.top()) {
         (DATABASE, "AllocatedStorage") if smaller => Some("the storage of a database cannot become smaller"),
+        // The schema does not mark them, its text says it: "the update request fails", so that nobody
+        // loses a key by changing a field. `tf-aws`, `kms/key.go`, replaces the key here.
+        (KEY, "KeySpec" | "KeyUsage" | "MultiRegion" | "Origin") => {
+            Some("this can never change for a key. Make a new key, and delete this one when nothing needs it")
+        }
         _ => None,
     }
+}
+/// Databases that AWS deletes only without a last snapshot: their data also lives elsewhere.
+pub fn copy_of(spec: &Value) -> Option<String> {
+    let t = |k: &str| spec.get(k).and_then(Value::as_text).filter(|t| !t.is_empty());
+    if let Some(c) = t("DBClusterIdentifier") {
+        return Some(format!("a member of the cluster {c}, which keeps the data"));
+    }
+    t("SourceDBInstanceIdentifier").map(|s| format!("a read replica of {s}, which keeps the data"))
 }
 /// Waiting times by type, in seconds, and how long a list can lag behind. From AWS's documentation
 /// where it says so; otherwise generous.

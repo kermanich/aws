@@ -20,6 +20,7 @@ use kermanich_engine_aws::{Aws, client::Budget};
 use kermanich_model::{Id, Object};
 use kermanich_proto::{
     BoxFuture, Fault,
+    approval::{self, Approver},
     client::{Operation, Plan, Reply, Request},
     cloud::{BrokerReply, BrokerRequest, Place},
     secrets,
@@ -110,7 +111,7 @@ impl Machine {
             engines.clone(),
             self.installation.clone(),
         ));
-        Life { api: Arc::new(Api { c, planner, syncer }), db, engines, _tasks: tasks }
+        Life { api: Arc::new(Api { c, planner, syncer, promoter: None }), db, engines, _tasks: tasks }
     }
 }
 impl Life {
@@ -185,6 +186,25 @@ impl Life {
         .await
     }
     /// Permits every step that waits for a person, and says which ones those were.
+    /// Signs what the core shows, as `kermanich approve` does. The key is worth nothing outside this
+    /// test: it is the same in every run, and no other installation knows it.
+    async fn sign(&self, id: &str) -> Result<(), String> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        if self.view().rows::<kermanich_control::db::ApproverRow>("").is_empty() {
+            let a = Approver {
+                name: "tester".into(),
+                key: kermanich_sign::Public::from_key(&key).line(),
+                namespaces: vec!["/".into()],
+                hardware: false,
+            };
+            self.api.add_approver("root", a).await.map_err(|f| f.to_string())?;
+        }
+        let Reply::Approval(content) = self.ask(Request::Approval { id: id.into() }).await? else {
+            return Err("nothing to sign".into());
+        };
+        let signature = kermanich_sign::sign(&content, approval::NAMESPACE, &key);
+        self.ask(Request::Approve { content, signature }).await.map(drop)
+    }
     pub async fn permit(&self, only: &str) -> Result<Vec<Operation>, String> {
         let mut out = Vec::new();
         for op in self.view().rows::<kermanich_control::db::OpRow>("") {
@@ -194,7 +214,7 @@ impl Life {
             let Reply::Operation(o) = self.ask(Request::Operation { id: op.id.clone() }).await? else {
                 return Err("no operation".into());
             };
-            self.ask(Request::Allow { id: op.id, plan_hash: o.plan_hash.clone() }).await?;
+            self.sign(&op.id).await?;
             out.push(*o);
         }
         Ok(out)

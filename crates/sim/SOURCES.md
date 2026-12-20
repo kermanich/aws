@@ -1,0 +1,61 @@
+# Where the behaviour of the simulation comes from
+
+The simulation must behave like AWS and not like our engine wants AWS to be. Each behaviour has one of these grounds:
+
+- **model**: AWS's published API model, `aws/api-models-aws`, commit `fb6d69ae`, with service and shape.
+- **guide**: AWS's user guide, read on 2026-12-20.
+- **schema**: the public CloudFormation schema of the type, file of 2026-12-19.
+- **guess**: nobody at AWS wrote it down, or we did not find it. Every guess is a line in [`CUT3.md`](../../CUT3.md).
+
+## Cloud Control
+
+| Behaviour | Ground |
+|---|---|
+| AWS JSON 1.0 over HTTP, names of actions, shapes and errors | model `cloudcontrol` |
+| The same token gives the same request back. After 36 hours it counts as a new request | model, `CreateResourceInput$ClientToken` |
+| The same token with other parameters: `ClientTokenConflictException` | model |
+| Progress can be asked for during 7 days | guide, "Managing resource operation requests" |
+| A second change of a busy object: `ConcurrentOperationException` | model |
+| Changes are JSON patches (RFC 6902), applied in order; one bad operation refuses all | guide, "Updating a resource" |
+| A property that can only be set at creation: `NotUpdatableException` | model |
+| Lists also show what was not made through Cloud Control, with all or only some properties | guide, "Discovering resources" |
+| Which types can be listed, which lists need a parent | schema, `handlers.list` |
+| *Which* types show all properties in a list | **guess**: a third of them |
+| Write-only properties are never shown | schema, `writeOnlyProperties` |
+| A patch of something with write-only properties is accepted if it does not touch them | **guess** |
+| Missing rights: a read fails with `GeneralServiceException` and "AccessDenied"; a write fails in its progress | **guess** for the exact code |
+| All rights that the schema names for a handler are needed | **guess**, stricter than AWS |
+| A create can make the object and then report a failure | **guess** for how often |
+| `ThrottlingException` | model. The limits are a **guess**: 20 calls a second for each API and region |
+
+## Consistency and time
+
+| Behaviour | Ground |
+|---|---|
+| A reading shows an old state for up to 2 s, a list for up to 10 s | **guess**; that it happens is documented for EC2 and IAM. `points.rs` also runs with 40 s and 55 s |
+| A new role cannot be used for up to 8 s | IAM's delay is documented, its length is a **guess** |
+| A database needs 5–15 minutes | user guide: "several minutes"; the numbers are a **guess** |
+| All other times | **guess** |
+
+## The services
+
+| Behaviour | Ground |
+|---|---|
+| VPC: host bits in the network are cut off. A VPC with content cannot be deleted. The default security group goes with it | model `ec2`, `CreateVpc`, `DeleteVpc` |
+| Security group: without a rule for outgoing traffic AWS adds one that allows everything | EC2 user guide |
+| S3: new buckets are encrypted and closed to the public | S3 user guide |
+| S3: a bucket is deleted only without objects, versions and delete markers | model `s3`, `DeleteBucket` |
+| SQS: a name is blocked for 60 s after the delete | model `sqs`, `QueueDeletedRecently` |
+| KMS: deletion waits 7–30 days. After a cancel the key is `Disabled`. At most 25 rotations on demand | model `kms`, `ScheduleKeyDeletion`, `CancelKeyDeletion`, `RotateKeyOnDemand` |
+| KMS: Cloud Control does not find a key that waits for its deletion | **guess**, from the general contract for resource handlers |
+| RDS: `deleting` until the final snapshot exists. Automated backups go with the instance unless they are kept | model `rds`, `DeleteDBInstance` |
+| RDS: restore makes a new instance | model `rds`, `RestoreDBInstanceFromDBSnapshot` |
+| Route 53: a new zone has an SOA and NS records, and only a zone without others can be deleted | model `route-53`, `CreateHostedZone`, `DeleteHostedZone` |
+| Route 53: identifier of a record without `SetIdentifier` | **guess** |
+| STS: `GetCallerIdentity` needs no rights | model `sts` |
+| All other types: usual values, fixed properties and identifiers as the schema says, and nothing else | schema |
+
+## What checks the simulation itself
+
+- boto3, AWS's own client for Python, talks to it (`tests/boto.rs`). It shows that the wire formats are right, not that the behaviour is.
+- The engine also runs against moto 5.2.7 (Apache-2.0), which others wrote: STS, emptying S3 buckets with versions, tags, KMS and RDS operations. moto has no Cloud Control, so **creating and changing through Cloud Control is confirmed only by our own simulation.**
