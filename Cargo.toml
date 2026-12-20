@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# The sdk is checked out next to this repository.
+kermanich-model = { path = "../sdk/crates/model" }
+kermanich-file = { path = "../sdk/crates/file" }
+kermanich-proto = { path = "../sdk/crates/proto" }
+kermanich-types = { path = "../sdk/crates/types" }
+kermanich-conform = { path = "../sdk/crates/conform" }
+kermanich-aws-types = { path = "crates/importer" }
+kermanich-aws-wire = { path = "crates/wire" }
+kermanich-aws-sim = { path = "crates/sim" }
+kermanich-engine-aws = { path = "crates/engine" }
+kermanich-aws-broker = { path = "crates/broker" }
+kermanich-aws-empty = { path = "crates/empty" }
+# The final test runs a whole core inside itself. Nothing that is shipped needs these two.
+kermanich-control = { path = "../core/crates/control" }
+kermanich-store = { path = "../core/crates/store" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros", "sync", "time", "signal", "process"] }
+thiserror = "2"
+sha2 = "0.10"
+hmac = "0.12"
+fastrand = "2"
+zip = { version = "8", default-features = false, features = ["deflate"] }
+clap = { version = "4", features = ["derive", "env"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+quick-xml = "0.38"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev.package."*"]
+opt-level = 2

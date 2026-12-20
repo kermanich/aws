@@ -1,0 +1,73 @@
+# Types that we looked at closely. `maturity: verified` needs every settable field changed once in a
+# real account, so nothing here can have it yet.
+#
+# operations: what each loses, in words, or `nothing`.
+# usual: what AWS takes when nothing is written. Import leaves such values out of the files. Sources:
+#   CreateVpc, CreateSubnet, CreateSecurityGroup (EC2 API reference); CreateRole (IAM);
+#   CreateKey (KMS); CreateQueue and SetQueueAttributes (SQS); "Default settings for new buckets"
+#   (S3 user guide); CreateDBInstance (RDS API reference).
+#   Values that AWS picks anew for each object, such as a backup window, are not usual.
+AWS::EC2::VPC:
+  maturity: simulated
+  usual: {InstanceTenancy: default, EnableDnsSupport: true, EnableDnsHostnames: false}
+AWS::EC2::Subnet:
+  maturity: simulated
+  usual:
+    MapPublicIpOnLaunch: false
+    AssignIpv6AddressOnCreation: false
+    EnableDns64: false
+    Ipv6Native: false
+    PrivateDnsNameOptionsOnLaunch: {HostnameType: ip-name, EnableResourceNameDnsARecord: false, EnableResourceNameDnsAAAARecord: false}
+AWS::EC2::SecurityGroup:
+  maturity: simulated
+  usual:
+    SecurityGroupEgress: [{CidrIp: 0.0.0.0/0, IpProtocol: "-1"}]
+AWS::IAM::Role:
+  maturity: simulated
+  usual: {MaxSessionDuration: 3600, Description: ""}
+AWS::KMS::Key:
+  maturity: simulated
+  usual: {Enabled: true, EnableKeyRotation: false, Description: ""}
+  operations:
+    rotate: nothing
+    schedule-deletion: "everything that was encrypted with this key, after 7 to 30 days"
+    cancel-deletion: nothing
+AWS::S3::Bucket:
+  maturity: simulated
+  usual:
+    BucketEncryption: {ServerSideEncryptionConfiguration: [{BucketKeyEnabled: false, ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]}
+    PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+    OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+  operations:
+    empty: "every object in the bucket, with all versions"
+AWS::SQS::Queue:
+  maturity: simulated
+  usual:
+    DelaySeconds: 0
+    MaximumMessageSize: 1048576
+    MessageRetentionPeriod: 345600
+    ReceiveMessageWaitTimeSeconds: 0
+    VisibilityTimeout: 30
+    SqsManagedSseEnabled: true
+AWS::Route53::RecordSet: {maturity: simulated}
+AWS::RDS::DBSubnetGroup: {maturity: simulated}
+AWS::RDS::DBInstance:
+  maturity: simulated
+  usual:
+    AutoMinorVersionUpgrade: true
+    BackupRetentionPeriod: 1
+    BackupTarget: region
+    CopyTagsToSnapshot: false
+    DatabaseInsightsMode: standard
+    DedicatedLogVolume: false
+    DeletionProtection: false
+    EnableIAMDatabaseAuthentication: false
+    EnablePerformanceInsights: false
+    MonitoringInterval: 0
+    MultiAZ: false
+    NetworkType: IPV4
+    ManageMasterUserPassword: false
+  operations:
+    snapshot: nothing
+    reboot: nothing
+    failover: nothing

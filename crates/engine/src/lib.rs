@@ -1,0 +1,120 @@
+//! The engine for AWS. `decide` is pure, `act` changes one object, `look` reads whole accounts.
+//! Everything goes through `client`, which refuses to write to a real account until a person has
+//! reviewed the list of types that hold data.
+pub mod act;
+pub mod client;
+pub mod compare;
+pub mod decide;
+pub mod depth;
+pub mod look;
+
+use client::{Budget, Client, Clock};
+use kermanich_aws_wire::Transport;
+use kermanich_model::{Object, PlanLine};
+use kermanich_proto::{
+    BoxFuture, Fault,
+    cloud::{AdoptRequest, AdoptResult, Inventory, Look, MissingRight},
+    engine::{Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Subject, TypeInfo},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
+
+pub struct Aws {
+    pub client: Client,
+    /// At most this many of each kind that costs money by the hour.
+    most: usize,
+    /// Held while one more of them is made.
+    places: tokio::sync::Mutex<()>,
+    /// Tokens of creates that were sent, and names that a list may not show yet. Only to save calls
+    /// and money: after a restart the list itself is asked.
+    known: Mutex<HashSet<String>>,
+    recent: Mutex<Vec<(String, String, u64)>>,
+    /// How many tokens of one intent have been used up. After a restart they are walked through again.
+    rounds: Mutex<HashMap<String, u32>>,
+}
+impl Aws {
+    pub fn new(transport: Arc<dyn Transport>, clock: Clock, budget: Budget, most: usize) -> Aws {
+        let reviewed = kermanich_types::package("aws").is_some_and(|p| p.head.unreviewed == 0);
+        Aws {
+            client: Client::new(transport, clock, budget, reviewed),
+            most,
+            places: tokio::sync::Mutex::new(()),
+            known: Mutex::default(),
+            recent: Mutex::default(),
+            rounds: Mutex::default(),
+        }
+    }
+}
+impl Engine for Aws {
+    fn describe(&self) -> Manifest {
+        let kinds: Vec<String> = kermanich_types::package("aws")
+            .map(|p| p.kinds().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let types = kinds
+            .into_iter()
+            .filter_map(|kind| {
+                let (d, c) = decide::definition(&kind).ok()?;
+                c.read.as_ref()?;
+                let minutes = [&c.create, &c.update, &c.delete]
+                    .into_iter()
+                    .flatten()
+                    .map(|h| h.minutes)
+                    .max()
+                    .unwrap_or(0);
+                let (longest, lag) = depth::times(&kind, minutes);
+                let classes = if d.holds_data { vec!["holds-data".into()] } else { vec![] };
+                Some(TypeInfo {
+                    kind,
+                    classes,
+                    longest_call_seconds: longest,
+                    listing_delay_seconds: lag,
+                    maturity: Some(c.maturity),
+                })
+            })
+            .collect();
+        Manifest {
+            name: "aws".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            types,
+            child_kinds: vec![],
+            needs_network: true,
+            in_cloud: true,
+        }
+    }
+    fn check(&self, o: &Object) -> Vec<Fault> {
+        decide::check(o)
+    }
+    fn next(&self, s: &Subject) -> Next {
+        decide::next(s)
+    }
+    fn read<'a>(&'a self, s: &'a Subject) -> BoxFuture<'a, Reading> {
+        Box::pin(self.reading(s))
+    }
+    fn plan<'a>(&'a self, i: &'a PlanInput) -> BoxFuture<'a, Result<Vec<PlanLine>, Fault>> {
+        Box::pin(async { decide::plan(i.before.as_ref(), i.after.as_ref()) })
+    }
+    fn perform<'a>(&'a self, p: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(self.act(p))
+    }
+    fn find<'a>(&'a self, p: &'a Perform) -> BoxFuture<'a, Result<Vec<Found>, Fault>> {
+        Box::pin(Aws::find(self, p))
+    }
+    fn list<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<Found>, Fault>> {
+        let f = Fault::new("CannotList", "objects live in accounts, and this question names none");
+        Box::pin(async { Err(f.fix("ask `marked` with an account")) })
+    }
+    fn marked<'a>(&'a self, l: &'a Look) -> BoxFuture<'a, Result<Vec<Found>, Fault>> {
+        Box::pin(Aws::marked(self, l))
+    }
+    fn inventory<'a>(&'a self, l: &'a Look) -> BoxFuture<'a, Result<Inventory, Fault>> {
+        Box::pin(Aws::inventory(self, l))
+    }
+    fn adopt<'a>(&'a self, a: &'a AdoptRequest) -> BoxFuture<'a, Result<AdoptResult, Fault>> {
+        Box::pin(Aws::adopt(self, a))
+    }
+    fn rights<'a>(&'a self, l: &'a Look) -> BoxFuture<'a, Result<Vec<MissingRight>, Fault>> {
+        Box::pin(Aws::rights(self, l))
+    }
+}

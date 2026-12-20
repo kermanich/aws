@@ -1,0 +1,25 @@
+[package]
+name = "kermanich-aws-trial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+kermanich-engine-aws.workspace = true
+kermanich-aws-broker.workspace = true
+kermanich-aws-empty.workspace = true
+kermanich-aws-sim.workspace = true
+kermanich-aws-types.workspace = true
+kermanich-aws-wire.workspace = true
+kermanich-control.workspace = true
+kermanich-store.workspace = true
+kermanich-types.workspace = true
+kermanich-model.workspace = true
+kermanich-file.workspace = true
+kermanich-proto.workspace = true
+serde_json.workspace = true
+fastrand.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+clap.workspace = true
+[lints]
+workspace = true

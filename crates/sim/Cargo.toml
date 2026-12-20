@@ -1,0 +1,22 @@
+[package]
+name = "kermanich-aws-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+kermanich-aws-wire.workspace = true
+kermanich-aws-types.workspace = true
+kermanich-proto.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+fastrand.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+clap.workspace = true
+jiff.workspace = true
+[lints]
+workspace = true

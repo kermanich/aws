@@ -1,0 +1,5 @@
+/target
+# Schemas of AWS and the package made from them. See schemas/README.md.
+/schemas/*.json
+/schemas/*.zip
+/schemas/*.types

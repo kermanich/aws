@@ -1,0 +1,64 @@
+use kermanich_aws_broker::{Broker, accounts};
+use kermanich_aws_sim::{Aws, Settings};
+use kermanich_proto::cloud::{BrokerReply, BrokerRequest, Credential, Place, Role};
+use serde_json::json;
+use std::sync::Arc;
+
+const NOW: u64 = 1_790_000_000_000;
+fn place(account: &str) -> Place {
+    Place { cloud: "aws".into(), account: account.into(), region: "eu-central-1".into() }
+}
+fn set_up(reader: &str) -> (Broker, Aws) {
+    let sim = Aws::new(Settings::default(), || NOW);
+    sim.add_user(
+        "broker",
+        "AKIABROKER",
+        "s3cret",
+        vec![json!({"Statement": {"Effect": "Allow", "Action": "sts:AssumeRole", "Resource": "*"}})],
+    );
+    let trust = json!({"Statement": {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::123456789012:user/broker"}, "Action": "sts:AssumeRole"}});
+    for r in ["r", "w"] {
+        sim.make("global", "AWS::IAM::Role", json!({"RoleName": r, "AssumeRolePolicyDocument": trust}))
+            .unwrap();
+    }
+    let key = std::env::temp_dir().join(format!("kermanich-broker-test-{}", std::process::id()));
+    std::fs::write(&key, "AKIABROKER s3cret\n").unwrap();
+    let text = format!(
+        "aws:\n  \"123456789012\":\n    reader: {reader}\n    writer: w\n    key: {}\n",
+        key.display()
+    );
+    let accounts = accounts("accounts.yaml", text.as_bytes()).unwrap();
+    (Broker { accounts, transport: Arc::new(sim.clone()), clock: Arc::new(|| NOW) }, sim)
+}
+async fn lend(b: &Broker, account: &str, role: Role) -> Result<Credential, String> {
+    match b.answer(BrokerRequest::Lend { place: place(account), role, reason: "01abc/x y".into() }).await {
+        Ok(BrokerReply::Credential(c)) => Ok(c),
+        Ok(x) => panic!("{x:?}"),
+        Err(f) => Err(format!("{} {}", f.code, f.text)),
+    }
+}
+#[tokio::test]
+async fn two_roles_with_names_that_the_log_of_the_account_shows() {
+    let (b, _) = set_up("r");
+    let r = lend(&b, "123456789012", Role::Reader).await.unwrap();
+    let w = lend(&b, "123456789012", Role::Writer).await.unwrap();
+    assert!(r.key_id != w.key_id && r.expires == NOW + 3_600_000, "{r:?}");
+    assert_eq!(w.name, "kermanich-w-01abc-x-y");
+    assert!(
+        !format!("{w:?}").contains(std::str::from_utf8(w.secret.reveal()).unwrap()),
+        "a credential can be printed"
+    );
+}
+#[tokio::test]
+async fn what_cannot_be_lent_says_why() {
+    let (b, _) = set_up("missing");
+    assert!(lend(&b, "123456789012", Role::Reader).await.unwrap_err().starts_with("RoleRefused"));
+    assert!(lend(&b, "999999999999", Role::Reader).await.unwrap_err().starts_with("UnknownAccount"));
+}
+#[test]
+fn settings_that_would_let_a_plan_write() {
+    let read = |t: &str| accounts("f", t.as_bytes()).unwrap_err();
+    assert!(read("aws:\n  \"123456789012\": {reader: a, writer: a, key: /k}\n").contains("the same role"));
+    assert!(read("aws:\n  \"123456789012\": {reader: a, writer: b}\n").contains("either"));
+    assert!(read("aws:\n  \"12\": {reader: a, writer: b, key: /k}\n").contains("no account"));
+}
