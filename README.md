@@ -1,8 +1,10 @@
 # kermanich aws
 
-The engine for AWS. Part of [kermanich](https://github.com/kermanich/design/blob/main/IDEA.md), a planned replacement for Kubernetes and Terraform Enterprise.
+The engine for AWS: it imports, plans, changes and watches cloud resources, mostly through AWS Cloud Control, which covers 1,861 of 1,957 types in the same way.
 
-**Build 3 works against a simulated AWS and has never talked to a real one.** It refuses to write to a real account until a person has reviewed [`data-types.yaml`](data-types.yaml). [`CUT3.md`](CUT3.md) lists what only a real account can prove, cheapest first.
+Part of [kermanich](https://github.com/kermanich), one control plane for a cluster and the cloud around it. **Early work: not ready for production.**
+
+**It has only managed a simulated AWS so far.** On a real account it writes only to types whose entry in [`data-types.yaml`](data-types.yaml) was reviewed: that list says which types hold data, so that deleting them needs a signature. The groups marked as reviewed were read by an AI at the owner's request. Check them yourself before you rely on them. [`CUT3.md`](CUT3.md) lists what only a real account can prove.
 
 | Program | What it does |
 |---|---|
@@ -23,7 +25,11 @@ scripts/smoke.sh /tmp/k                 # the real programs, each as its own pro
 scripts/rules-off.py /tmp/off           # switches off each protective rule and expects a failed test
 ```
 
-- [`spec3.md`](spec3.md): build 3
-- [`CUT3.md`](CUT3.md): what is missing and what only a real account can prove
 
-Licence: Apache-2.0.
+## Specs
+
+[`spec3.md`](spec3.md) · [`CUT3.md`](CUT3.md)
+
+## Licence
+
+Apache-2.0, see [`LICENSE`](LICENSE).
