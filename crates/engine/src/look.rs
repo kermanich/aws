@@ -43,6 +43,8 @@ fn own_calls(kind: &str) -> &'static [&'static str] {
             "s3:ListBucketMultipartUploads",
             "s3:AbortMultipartUpload",
         ],
+        // For a disk that follows its copy away from a machine that nobody reaches.
+        depth::ATTACHMENT => &["ec2:DescribeInstances", "ec2:StopInstances"],
         depth::KEY => {
             &["kms:RotateKeyOnDemand", "kms:ScheduleKeyDeletion", "kms:CancelKeyDeletion", "kms:EnableKey"]
         }

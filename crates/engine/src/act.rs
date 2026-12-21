@@ -2,7 +2,7 @@
 use crate::{
     Aws,
     client::{denied, refused, throttled},
-    decide::{definition, handle, here, identifier, name_property, owner},
+    decide::{self, definition, handle, here, identifier, name_property, owner},
     depth,
 };
 use kermanich_aws_wire::CallError;
@@ -60,10 +60,81 @@ impl Aws {
             return cannot_tell(format!("it is in {h}, and this request is about {}", c.place));
         }
         match self.patient(|| self.get(c, &s.object.kind, identifier(h))).await {
-            Ok(Some(values)) => Reading::Found { handle: h.clone(), values },
+            Ok(Some(mut values)) => {
+                let leaves = s.object.state == kermanich_model::State::Retiring && s.machine.is_some();
+                if let (true, Value::Map(m), Some((_, i))) = (leaves, &mut values, h.rsplit_once('|')) {
+                    match self.machine_state(c, i).await {
+                        Ok(x) => m.insert(decide::MACHINE_STATE.into(), Value::text(x)),
+                        Err(e) => return cannot_tell(fault(&e).text),
+                    };
+                }
+                Reading::Found { handle: h.clone(), values }
+            }
             Ok(None) if s.object.kind == depth::KEY => self.waiting_key(c, h).await,
             Ok(None) => Reading::NotFound,
             Err(e) => cannot_tell(fault(&e).text),
+        }
+    }
+    /// `running`, `stopped` and so on. Empty: AWS does not know it, which says nothing about whether it runs.
+    async fn machine_state(&self, c: &InCloud, id: &str) -> Result<String, CallError> {
+        let ask = [("InstanceId.1", id)];
+        let r = self.patient(|| self.client.query(c, "ec2", "DescribeInstances", &ask)).await;
+        match r {
+            Ok(x) => {
+                let mut all = x.find("instancesSet").into_iter().flat_map(|s| s.all("item"));
+                let one = all.find(|i| i.text("instanceId") == id);
+                Ok(one.and_then(|i| i.get("instanceState")).map(|s| s.text("name")).unwrap_or_default())
+            }
+            Err(e) if e.code() == "InvalidInstanceID.NotFound" => Ok(String::new()),
+            Err(e) => Err(e),
+        }
+    }
+    /// The last look before a disk leaves its machine: is the proof still good? `None`: it is.
+    async fn may_still_write(&self, p: &Perform, c: &InCloud, id: &str) -> Option<Outcome> {
+        let m = p.subject.machine.as_ref()?;
+        if m.released {
+            return None;
+        }
+        let instance = id.split_once('|').map_or("", |x| x.1);
+        match self.machine_state(c, instance).await {
+            Ok(s) if s == "stopped" || s == "terminated" => None,
+            Ok(s) => {
+                let s = if s.is_empty() { "unknown to AWS" } else { &s };
+                let f = Fault::new("MayStillWrite", format!("the machine {} ({instance}) is {s}", m.name));
+                Some(Outcome::Refused { fault: f, permanent: false })
+            }
+            Err(e) => Some(self.failed_read(&e)),
+        }
+    }
+    /// Stops a machine that may still write, and waits until AWS says that it is stopped.
+    async fn stop_machine(&self, p: &Perform, c: &InCloud, id: &str) -> Outcome {
+        let instance = id.split_once('|').map_or("", |x| x.1);
+        if p.subject.machine.as_ref().is_none_or(|m| m.instance != instance || instance.is_empty()) {
+            let text = format!("nobody has told kermanich that the machine {instance} belongs to it");
+            return Outcome::Refused { fault: Fault::new("NotOurMachine", text), permanent: true };
+        }
+        if let Some(why) = self.client.locked_for(&p.subject.object.kind) {
+            return not_sent(&CallError::NotSent(why));
+        }
+        let going = |s: &str| Outcome::Working { why: format!("the machine {instance} is {s}"), after_seconds: 10 };
+        match self.machine_state(c, instance).await {
+            Ok(s) if s == "stopped" || s == "terminated" => {
+                Outcome::Done { handle: p.call.target.clone(), reading: None }
+            }
+            Ok(s) if s == "running" || s == "pending" => {
+                // Without `Force`: it gets the time to write what it still holds.
+                match self.client.query(c, "ec2", "StopInstances", &[("InstanceId.1", instance)]).await {
+                    Ok(_) => going("stopping"),
+                    Err(e) if e.code() == "IncorrectInstanceState" => going("changing its state"),
+                    Err(e) => self.failed_own(&e),
+                }
+            }
+            Ok(s) if s.is_empty() => {
+                let f = Fault::new("NoSuchMachine", format!("AWS does not know the machine {instance}"));
+                Outcome::Refused { fault: f, permanent: false }
+            }
+            Ok(s) => going(&s),
+            Err(e) => self.failed_read(&e),
         }
     }
     /// Cloud Control hides a key that waits for its deletion, although it can still be brought back.
@@ -108,6 +179,9 @@ impl Aws {
         } else if r.get("delete").is_some() && p.subject.object.kind == depth::DATABASE {
             self.delete_database(p, c, target).await
         } else if r.get("delete").is_some() {
+            if let Some(no) = self.may_still_write(p, c, target).await {
+                return no;
+            }
             let body = json!({"TypeName": p.subject.object.kind, "Identifier": target});
             self.write(p, c, "DeleteResource", body).await
         } else {
@@ -328,6 +402,21 @@ impl Aws {
             "Throttling" => Outcome::Throttled { after_seconds: 10 },
             "NotUpdatable" => Outcome::NeedsReplacement { why: text.into() },
             "AccessDenied" | "InvalidCredentials" | "ServiceLimitExceeded" | "ResourceConflict" => {
+                refuse(false)
+            }
+            // ModifyVolume: four changes in 24 hours, one after the other.
+            _ if text.contains("ModificationRateExceeded") || text.contains("maximum modification rate") => {
+                let why = "AWS allows four changes of one disk in 24 hours, and this one has had them";
+                let f = Fault::new("ChangeLimit", why)
+                    .fix("nothing to do: it is tried again until AWS allows it. The disk works as it is meanwhile");
+                Outcome::Refused { fault: f, permanent: false }
+            }
+            _ if text.contains("IncorrectModificationState") || text.contains("currently being modified") => {
+                let why = "AWS is still busy with the last change of this disk, and allows one at a time".into();
+                Outcome::Working { why, after_seconds: 60 }
+            }
+            // The disk is still attached elsewhere, still being made, or still mounted.
+            _ if text.contains("VolumeInUse") || text.contains("IncorrectState") || action == "DeleteResource" && code == "NotStabilized" => {
                 refuse(false)
             }
             // Somebody still uses it. That ends when they are gone.
@@ -576,6 +665,9 @@ impl Aws {
     async fn operate(&self, p: &Perform, c: &InCloud, id: &str) -> Outcome {
         let op = p.call.request.get("operation").and_then(Value::as_text).unwrap_or_default();
         let done = Outcome::Done { handle: p.call.target.clone(), reading: None };
+        if op == decide::STOP {
+            return self.stop_machine(p, c, id).await;
+        }
         let r = match (p.subject.object.kind.as_str(), op) {
             (depth::DATABASE, "snapshot") => {
                 // The token makes the name, so a second try finds the first one.

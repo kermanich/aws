@@ -79,3 +79,20 @@ API reference `2015-12-01` and the user guide for Network Load Balancers, read o
 | Zone of the DNS name in Frankfurt, `Z3F0SRJ5LGBH90` | general reference, endpoints |
 | 90 to 240 s until a balancer exists | **guess** |
 | Health checks and connections | not simulated |
+
+## Disks and machines (EC2)
+
+API reference `2016-11-15` and the EBS user guide, read on 2026-12-21.
+
+| Behaviour | Ground |
+|---|---|
+| Sizes, IOPS and throughput of each type | API, `CreateVolume`, `ModifyVolume` |
+| Four changes of a disk in a rolling 24 hours, each after the last has ended. Never smaller | API, `ModifyVolume` |
+| The code for a fifth change, `VolumeModificationRateExceeded`, and 10 minutes for one change | **guess** |
+| Attach: the same zone, an instance that runs or is stopped, a free name, a disk that is not in use | API, `AttachVolume`, and the page of error codes |
+| 26 free places on an instance | **guess**: the real number depends on the type |
+| Detach of a disk that is still mounted hangs | API, `DetachVolume` (`busy`). That Cloud Control gives up after 10 minutes is a **guess** |
+| `StopInstances`: `stopping`, then `stopped`. The answer has no `…Result` around it | API, `StopInstances`, `InstanceState` |
+| A terminated instance lets go of its disks, and is told for less than an hour more | API, `DescribeInstances`. The first half also from the user guide |
+| How Cloud Control words these errors | **guess**: code and text as EC2 gives them |
+| Content of a disk, and who has it mounted | not simulated. The test says it |

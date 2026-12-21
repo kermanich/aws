@@ -1,6 +1,6 @@
 //! What the services do with a model: values they choose, values they rewrite, names that are taken,
 //! things that depend on each other. Ten types in depth, all others from their schema alone.
-use crate::{Fail, Gone, Object, SECOND, World, elb, fail, iam, kms, rds, s3, schema, schemas};
+use crate::{Fail, Gone, Object, SECOND, World, ec2, elb, fail, iam, kms, rds, s3, schema, schemas};
 use fastrand::Rng;
 use serde_json::{Map, Value as Json, json};
 
@@ -475,6 +475,7 @@ impl World {
                 let old = old.and_then(|id| self.real(at, kind, &id)).map(|o| o.model.clone());
                 elb::fill(self, at, kind, m, old.as_ref())?;
             }
+            ec2::INSTANCE | ec2::VOLUME | ec2::ATTACHMENT => ec2::fill(self, at, kind, m, now, new)?,
             QUEUE => {
                 if new {
                     let fifo = m.get("FifoQueue") == Some(&json!(true));
@@ -649,6 +650,9 @@ pub(crate) fn may_delete(w: &World, region: &str, kind: &str, id: &str, first: b
         ),
         GROUP if uses(&[GROUP, DATABASE, FUNCTION, elb::BALANCER]) => depends(),
         elb::BALANCER | elb::TARGETS => elb::may_delete(w, region, o),
+        ec2::VOLUME => ec2::may_delete(w, region, o),
+        // Whether it is still mounted is only known at the end.
+        ec2::ATTACHMENT if !first => ec2::may_delete(w, region, o),
         SUBNETS if uses(&[DATABASE]) => fail(
             400,
             "InvalidRequest",

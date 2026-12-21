@@ -4,6 +4,7 @@
 //! expects. `SOURCES.md` names the source of each behaviour, and says where there was none and we
 //! had to choose. Nothing here uses the type package or the engine.
 mod control;
+mod ec2;
 mod elb;
 pub mod http;
 mod iam;
@@ -314,6 +315,7 @@ impl World {
     fn advance(&mut self, now: u64) {
         control::finish(self, now);
         rds::due(self, now);
+        ec2::due(self, now);
         self.gone.retain(|g| g.list_until > now || g.read_until > now);
     }
     pub(crate) fn chance(&mut self, p: f64) -> bool {
@@ -428,6 +430,7 @@ impl World {
             let (status, code) = match claim.service.as_str() {
                 "s3" => (503, "SlowDown"),
                 "cloudcontrolapi" | "kms" | "tagging" => (400, "ThrottlingException"),
+                "ec2" => (503, "RequestLimitExceeded"),
                 _ => (400, "Throttling"),
             };
             return fail(status, code, "Rate exceeded");
@@ -448,6 +451,7 @@ impl World {
             "cloudcontrolapi" => control::call(self, &c, &log.action.clone()),
             "sts" => iam::sts(self, &c),
             "iam" => iam::iam(self, &c),
+            "ec2" => ec2::call(self, &c, log),
             "rds" => rds::call(self, &c),
             "kms" => kms::call(self, &c, &log.action.clone()),
             "tagging" => tags::call(self, &c, &log.action.clone()),
@@ -500,6 +504,8 @@ fn write_error(api: &str, r: &Request, f: &Fail, id: &str) -> Response {
     let (kind, body) = if api == "s3" {
         let e = inner("Error").with([Xml::leaf("RequestId", id)]);
         ("application/xml", if r.method == "HEAD" { String::new() } else { e.write() })
+    } else if api == "ec2" {
+        ("text/xml;charset=UTF-8", ec2::error(f, id))
     } else if query {
         let e = inner("Error").with([Xml::leaf("Type", if f.status < 500 { "Sender" } else { "Receiver" })]);
         ("text/xml", Xml::new("ErrorResponse").with([e, Xml::leaf("RequestId", id)]).write())

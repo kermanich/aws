@@ -20,6 +20,7 @@ const READS: &[&str] = &[
     "sts GetCallerIdentity",
     "secretsmanager GetSecretValue",
     "iam SimulatePrincipalPolicy",
+    "ec2 DescribeInstances",
     "rds DescribeDBInstances",
     "rds DescribeDBSnapshots",
     "rds DescribeDBInstanceAutomatedBackups",
@@ -182,6 +183,7 @@ impl Client {
         let version = match service {
             "rds" => "2014-10-31",
             "sts" => "2011-06-15",
+            "ec2" => "2016-11-15",
             _ => "2010-05-08",
         };
         let fields = fields.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();

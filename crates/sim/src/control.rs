@@ -1,6 +1,6 @@
 //! AWS Cloud Control API, version 2021-09-30. Model: `cloudcontrol/service/2021-09-30`, behaviour:
 //! user guide, pages "resource-operations-*".
-use crate::{Answer, Call, Fail, HOUR, SECOND, World, elb, fail, iam, patch, schema, schemas, types};
+use crate::{Answer, Call, Fail, HOUR, SECOND, World, ec2, elb, fail, iam, patch, schema, schemas, types};
 use serde_json::{Value as Json, json};
 
 #[derive(Clone, Debug)]
@@ -67,6 +67,11 @@ pub(crate) fn finish(w: &mut World, now: u64) {
         let Some(mut p) = w.requests.remove(&token) else { continue };
         if p.result.is_ok() {
             let id = p.id.clone().unwrap_or_default();
+            if p.operation == "DELETE" && ec2::detaching(w, &p.region, &p.kind, &id, p.started, now) {
+                p.done = now + 5 * SECOND;
+                w.requests.insert(token, p);
+                continue;
+            }
             let end = match p.operation {
                 "UPDATE" => w.change(&p.region, &p.kind, &id, p.wanted.take().unwrap_or(Json::Null), at),
                 "DELETE" => w.delete(&p.region, &p.kind, &id, at),

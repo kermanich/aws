@@ -9,7 +9,7 @@ use kermanich_model::{
 use kermanich_proto::{
     Fault,
     cloud::{Drift, InCloud},
-    engine::{Again, Call, Connection, Effect, Next, Reading, Step, Subject},
+    engine::{Again, Call, Connection, Effect, Machine, Next, Reading, Step, Subject},
 };
 
 /// Every object is read at least once a day. The core moves this by up to 20% in both directions.
@@ -356,6 +356,10 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
         let several = c.we_name_it
             && c.identifier.len() > 1
             && !changed.iter().any(|k| c.identifier.iter().any(|i| i == k));
+        if s.machine.is_some() {
+            let why = "a disk of a Volume moves only after its old machine has let go of it";
+            return Err(Fault::new("Impossible", why));
+        }
         if named || several || depth::blocks(&o.kind, &want, &changed) {
             let first = guarded(s, handle, real);
             return Ok(first.unwrap_or_else(|| remove(s, d, "replace-remove", handle, seconds(&c.delete))));
@@ -640,8 +644,50 @@ fn retire(
     if s.done.iter().any(|x| x.step == "delete" && s.now < x.at + LAG_MS) {
         return Ok(wait(5, "AWS has accepted the delete"));
     }
+    if let Some(machine) = &s.machine {
+        return detach(s, machine, handle, real, seconds);
+    }
     Ok(remove(s, d, "delete", handle, seconds))
 }
+/// A disk leaves a machine only when that machine cannot write to it any more. There are two proofs: its
+/// agent says that it has let go, or AWS says that the machine is stopped. Silence, time and "not found"
+/// prove nothing. Without a proof the next step is to stop the machine, and somebody has to sign that.
+fn detach(s: &Subject, m: &Machine, handle: &str, real: &Value, seconds: u32) -> Result<Step, Fault> {
+    let id = identifier(handle);
+    let instance = id.split_once('|').map_or("", |x| x.1);
+    if instance != m.instance {
+        let text = format!("{id} names a machine that kermanich does not know as one of its own");
+        return Err(Fault::new("NotOurMachine", text)
+            .fix("detach the disk in AWS yourself, after its machine has unmounted it"));
+    }
+    let away = |proof: &str| {
+        let r = Value::map([("delete", Value::text(id)), ("proof", Value::text(proof))]);
+        call("delete", Effect::Delete, Again::Token, Some(handle), Loss::Nothing, seconds, r)
+    };
+    let state = real.get(MACHINE_STATE).and_then(Value::as_text).unwrap_or_default();
+    Ok(match state {
+        _ if m.released => away("released"),
+        "stopped" | "terminated" => away("stopped"),
+        "stopping" | "shutting-down" => wait(10, format!("the machine {} ({instance}) is {state}", m.name)),
+        "running" | "pending" if s.done.iter().any(|x| x.step == STOP && s.now < x.at + LAG_MS) => {
+            wait(5, "the machine was stopped, and readings do not show it yet")
+        }
+        "running" | "pending" => {
+            let loss = Loss::Named(format!(
+                "everything that still runs on the machine {} ({instance}), because it is stopped. It may still write to a disk that another machine needs, and it does not answer",
+                m.name
+            ));
+            let r = Value::map([("operation", Value::text(STOP))]);
+            call(STOP, Effect::Run, Again::Harmless, Some(handle), loss, 3600, r)
+        }
+        _ => wait(30, format!("cannot find out whether the machine {} ({instance}) still runs", m.name)),
+    })
+}
+/// Added to the reading of an attachment that is to go.
+pub const MACHINE_STATE: &str = "InstanceState";
+/// The step that stops a machine which may still write.
+pub const STOP: &str = "stop-machine";
+
 /// What protects this one against being deleted, if that is switched on.
 fn guard(real: &Value) -> Option<&'static str> {
     let on = |k: &&str| real.get(k).and_then(Value::as_bool) == Some(true);
@@ -887,4 +933,93 @@ pub fn plan(
         out.push(l);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kermanich_model::{Id, Object, Origin, State};
+    use kermanich_proto::engine::DoneStep;
+
+    fn subject(done: &[(&str, u64)], now: u64) -> Subject {
+        let object = Object {
+            id: Id::from_parts(1, 1),
+            kind: "AWS::EC2::VolumeAttachment".into(),
+            definition: String::new(),
+            namespace: Id::from_parts(1, 2),
+            name: "data".into(),
+            owner: None,
+            origin: Origin::default(),
+            spec: Value::Null,
+            spec_version: 1,
+            status: Value::Null,
+            engine_state: Value::Null,
+            state: State::Retiring,
+            conditions: vec![],
+            revision: 1,
+            created: 0,
+        };
+        let done = done.iter().map(|(step, at)| DoneStep { step: (*step).into(), at: *at });
+        Subject {
+            object,
+            installation: "i".into(),
+            namespace_path: "/".into(),
+            handle: None,
+            reading: None,
+            children: vec![],
+            used: Default::default(),
+            done: done.collect(),
+            answers: Default::default(),
+            operation: None,
+            now,
+            cloud: None,
+            machine: None,
+        }
+    }
+    const HANDLE: &str = "123456789012/eu-central-1/vol-0a|i-0b";
+    fn machine(instance: &str, released: bool) -> Machine {
+        Machine { name: "m1".into(), instance: instance.into(), released }
+    }
+    fn state(s: &str) -> Value {
+        Value::map([(MACHINE_STATE, Value::text(s))])
+    }
+    /// What the step is, and what it loses.
+    fn what(r: Result<Step, Fault>) -> String {
+        match r {
+            Ok(Step::Call(c)) => format!("{} {:?}", c.step, c.loss != Loss::Nothing),
+            Ok(Step::Wait { .. }) => "wait".into(),
+            Ok(x) => format!("{x:?}"),
+            Err(f) => f.code,
+        }
+    }
+
+    /// Only the word of the agent, or a machine that AWS says is off, lets a disk go without a signature.
+    #[test]
+    fn a_disk_leaves_its_machine_only_with_proof() {
+        let s = subject(&[], 1_000_000);
+        for (released, aws, want) in [
+            (true, "running", "delete false"),
+            (true, "", "delete false"),
+            (false, "stopped", "delete false"),
+            (false, "terminated", "delete false"),
+            (false, "stopping", "wait"),
+            (false, "shutting-down", "wait"),
+            // A person has to sign that it is stopped.
+            (false, "running", "stop-machine true"),
+            (false, "pending", "stop-machine true"),
+            // Not found, or an answer that says nothing: no proof, and nothing to stop.
+            (false, "", "wait"),
+            (false, "rebooting", "wait"),
+        ] {
+            let got = what(detach(&s, &machine("i-0b", released), HANDLE, &state(aws), 60));
+            assert_eq!(got, want, "{released} {aws}");
+        }
+        // A machine that kermanich was not told about is never stopped, and its disk not taken.
+        for m in [machine("i-0c", true), machine("", false)] {
+            assert_eq!(what(detach(&s, &m, HANDLE, &state("stopped"), 60)), "NotOurMachine", "{m:?}");
+        }
+        // Right after the stop, a reading that is behind is no reason to stop it again.
+        let s = subject(&[(STOP, 990_000)], 1_000_000);
+        assert_eq!(what(detach(&s, &machine("i-0b", false), HANDLE, &state("running"), 60)), "wait");
+    }
 }

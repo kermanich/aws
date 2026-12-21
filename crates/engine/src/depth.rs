@@ -7,6 +7,8 @@ use kermanich_model::{Loss, Value};
 pub const DATABASE: &str = "AWS::RDS::DBInstance";
 pub const BUCKET: &str = "AWS::S3::Bucket";
 pub const KEY: &str = "AWS::KMS::Key";
+pub const VOLUME: &str = "AWS::EC2::Volume";
+pub const ATTACHMENT: &str = "AWS::EC2::VolumeAttachment";
 /// Types that AWS lists only within a parent, if we know which kind that is.
 pub fn parent(kind: &str) -> Option<(&'static str, &'static str)> {
     (kind == "AWS::Route53::RecordSet").then_some(("AWS::Route53::HostedZone", "HostedZoneId"))
@@ -77,6 +79,8 @@ const HARMLESS: &[(&str, &[&str])] = &[
             "PublicAccessBlockConfiguration",
         ],
     ),
+    // `ModifyVolume` works on a disk in use and keeps what is on it. Smaller is refused, see `never`.
+    (VOLUME, &["AutoEnableIO", "Iops", "Size", "Throughput", "VolumeType"]),
     (KEY, &["EnableKeyRotation", "Enabled", "RotationPeriodInDays"]),
     (
         "AWS::SQS::Queue",
@@ -160,6 +164,7 @@ pub fn never(kind: &str, d: &Diff) -> Option<&'static str> {
     let smaller = matches!((number(&d.wanted), number(&d.found)), (Some(w), Some(f)) if w < f);
     match (kind, d.top()) {
         (DATABASE, "AllocatedStorage") if smaller => Some("the storage of a database cannot become smaller"),
+        (VOLUME, "Size") if smaller => Some("a disk cannot become smaller"),
         // The schema does not mark them, its text says it: "the update request fails", so that nobody
         // loses a key by changing a field. `tf-aws`, `kms/key.go`, replaces the key here.
         (KEY, "KeySpec" | "KeyUsage" | "MultiRegion" | "Origin") => {
@@ -191,6 +196,8 @@ pub fn blocks(kind: &str, spec: &Value, changed: &[&str]) -> bool {
     match kind {
         "AWS::EC2::Subnet" => kept("CidrBlock"),
         "AWS::EC2::SecurityGroup" => kept("GroupName"),
+        // A disk is attached to one machine at a time.
+        ATTACHMENT => kept("VolumeId"),
         _ => false,
     }
 }

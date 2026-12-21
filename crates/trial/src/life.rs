@@ -32,8 +32,15 @@ use tokio::{sync::mpsc, task::JoinSet};
 /// Build 3 has no secrets of its own objects here.
 pub struct NoCourier;
 impl Courier for NoCourier {
-    fn ask(&self, _: secrets::Request) -> BoxFuture<'_, Result<secrets::Reply, Fault>> {
-        Box::pin(async { Err(Fault::new("NotHere", "the final test has no courier")) })
+    fn ask(&self, r: secrets::Request) -> BoxFuture<'_, Result<secrets::Reply, Fault>> {
+        // Keys of volumes are only made and forgotten here. Nobody opens anything with them.
+        let volume = matches!(r, secrets::Request::Generate { .. } | secrets::Request::Forget { .. });
+        Box::pin(async move {
+            if volume {
+                return Ok(secrets::Reply::Ok);
+            }
+            Err(Fault::new("NotHere", "the final test has no courier"))
+        })
     }
 }
 struct NoSources;
@@ -123,6 +130,7 @@ impl Machine {
         Life {
             api: Arc::new(Api {
                 alerts: kermanich_control::alerts::Alerts::new(c.clone(), Arc::new(NoWayOut)),
+                signin: kermanich_control::signin::SignIn::new(c.clone(), Arc::new(NoWayOut)),
                 c,
                 planner,
                 syncer,
@@ -263,5 +271,16 @@ impl kermanich_control::alerts::Outward for NoWayOut {
     }
     fn silent(&self) -> Vec<kermanich_control::alerts::Silent> {
         vec![]
+    }
+}
+impl kermanich_control::signin::Outward for NoWayOut {
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Vec<(&'static str, kermanich_proto::secrets::Hidden)>,
+        _: kermanich_proto::secrets::Hidden,
+    ) -> kermanich_proto::BoxFuture<'a, Result<(u16, Vec<u8>), String>> {
+        Box::pin(async { Err("the bench has no sign-in provider".to_owned()) })
     }
 }
