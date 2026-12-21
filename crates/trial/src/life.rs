@@ -111,7 +111,7 @@ impl Machine {
             engines.clone(),
             self.installation.clone(),
         ));
-        Life { api: Arc::new(Api { c, planner, syncer, promoter: None }), db, engines, _tasks: tasks }
+        Life { api: Arc::new(Api { c, planner, syncer, promoter: None, archive: None }), db, engines, _tasks: tasks }
     }
 }
 impl Life {
