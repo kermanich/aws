@@ -106,7 +106,10 @@ pub fn build(
         }
         let more = depth.get(kind).cloned().unwrap_or_default();
         let d = schema::definition(j, &Extra { data: e.data, why: e.why, ..more });
-        let d = d.map_err(|e| format!("{kind}: {e}"))?;
+        let mut d = d.map_err(|e| format!("{kind}: {e}"))?;
+        if let Some(c) = d.cloud.as_mut() {
+            c.reviewed = e.reviewed;
+        }
         let c = d.cloud.as_ref().expect("an imported type has it");
         if let Some(why) = &c.read_only {
             b.read_only.push((kind.clone(), why.clone()));

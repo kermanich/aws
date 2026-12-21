@@ -182,6 +182,9 @@ impl Aws {
     /// Sends one write through Cloud Control and follows it. The same token always means the same
     /// request, so a second try finds the first one.
     async fn write(&self, p: &Perform, c: &InCloud, action: &str, body: Json) -> Outcome {
+        if let Some(why) = self.client.locked_for(&p.subject.object.kind) {
+            return self.failed_call(&CallError::NotSent(why), action);
+        }
         let start = tokio::time::Instant::now();
         let mut round = self.rounds.lock().unwrap().get(&p.token).copied().unwrap_or(0);
         let mut e = loop {
@@ -330,8 +333,16 @@ impl Aws {
             // Somebody still uses it. That ends when they are gone.
             _ if text.contains("DependencyViolation") || text.contains("dependent object") => refuse(false),
             _ if text.contains("BucketNotEmpty") => {
-                let f = Fault::new("NotEmpty", text)
-                    .fix(format!("kermanich run {} empty", p.subject.object.label()));
+                // The operation means the bucket that the object stands for now. After a replacement that
+                // is the new one, with the data that was just moved there.
+                let fix = match still(p) {
+                    Some(_) => format!("kermanich run {} empty", p.subject.object.label()),
+                    None => format!(
+                        "the OLD bucket {} still holds objects. Look at them and delete them in AWS. `empty` would hit the new one",
+                        p.call.target.as_deref().and_then(|t| t.rsplit('/').next()).unwrap_or("")
+                    ),
+                };
+                let f = Fault::new("NotEmpty", text).fix(fix);
                 Outcome::Refused { fault: f, permanent: false }
             }
             "InvalidRequest" | "AlreadyExists" => refuse(true),
@@ -344,14 +355,14 @@ impl Aws {
     /// The object that a failed create has made after all. `None`: there is none, for sure.
     async fn left_behind(&self, p: &Perform, e: &Json) -> Result<Option<Outcome>, Fault> {
         let done = |h| Ok(Some(Outcome::Done { handle: Some(h), reading: None }));
-        if let Some(h) = self.mine(p).await? {
-            return done(h);
-        }
-        // Lists lag behind. Only after that their silence says something.
+        // Lists and tags lag behind. Only after that their silence says something.
         let sure = e["EventTime"].as_f64().unwrap_or(0.0) * 1000.0 + 75_000.0;
         if ((self.client.clock)() as f64) < sure {
             let why = "the last try failed, and it is not certain yet that it left nothing".into();
             return Ok(Some(Outcome::Working { why, after_seconds: 20 }));
+        }
+        if let Some(h) = self.mine(p).await? {
+            return done(h);
         }
         Ok(None)
     }
@@ -431,8 +442,12 @@ impl Aws {
             .fix("look into the account, and adopt or remove what is there"));
         }
         let mut out = Vec::new();
-        for id in self.ids(c, &o.kind).await.map_err(|e| fault(&e))? {
-            if let Some(v) = self.get(c, &o.kind, &id).await.map_err(|e| fault(&e))? {
+        let passed = |id: &String| self.foreign.lock().unwrap().get(&p.token).is_some_and(|s| s.contains(id));
+        for id in self.patient(|| self.ids(c, &o.kind)).await.map_err(|e| fault(&e))? {
+            if passed(&id) {
+                continue;
+            }
+            if let Some(v) = self.patient(|| self.get(c, &o.kind, &id)).await.map_err(|e| fault(&e))? {
                 let f = self.found(c, cloud, &id, &v);
                 if f.object.as_ref() == Some(&o.id)
                     && f.installation.as_deref() == Some(p.subject.installation.as_str())
@@ -442,6 +457,12 @@ impl Aws {
                     if !old {
                         out.push(f);
                     }
+                } else {
+                    let mut all = self.foreign.lock().unwrap();
+                    if all.len() > 64 && !all.contains_key(&p.token) {
+                        all.clear(); // Only a longer search.
+                    }
+                    all.entry(p.token.clone()).or_default().insert(id);
                 }
             }
         }
@@ -499,7 +520,7 @@ impl Aws {
             }
             Err(e) => return self.failed_read(&e),
             Ok(x) if x.find("DBInstanceStatus").is_some_and(|s| s.value == "deleting") => {
-                return Outcome::Done { handle: p.call.target.clone(), reading: None };
+                return Outcome::Done { handle: still(p), reading: None };
             }
             // What RDS says now counts, not what a file says: a replica can have been promoted, and then
             // this is the only place where its data is.
@@ -525,7 +546,7 @@ impl Aws {
         }
         match self.client.query(c, "rds", "DeleteDBInstance", &f).await {
             // It takes minutes. The object keeps its handle, and readings show when it is gone.
-            Ok(_) => Outcome::Done { handle: p.call.target.clone(), reading: None },
+            Ok(_) => Outcome::Done { handle: still(p), reading: None },
             Err(e) if e.code() == "DBInstanceNotFound" => {
                 Outcome::Done { handle: None, reading: Some(Reading::NotFound) }
             }
@@ -733,4 +754,10 @@ pub fn fitting(fresh: &str, max: usize, rule: Compare, end: &str) -> String {
     }
     let n = format!("{head}-{tail}{end}");
     if rule == Compare::Upper { n.to_uppercase() } else { n.to_lowercase() }
+}
+
+/// The handle that a slow delete leaves behind. Only if it was the object itself: when the old one of a
+/// replacement goes, the object stands for the new one already.
+fn still(p: &Perform) -> Option<String> {
+    p.call.target.clone().filter(|t| Some(t) == p.subject.handle.as_ref())
 }

@@ -242,7 +242,9 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
             .fix("remove it from this target, or remove the mark in the other installation first"));
         }
     }
-    if let Some((h, real)) = found.filter(|(_, r)| r.get("KeyState").is_some()) {
+    if let Some((h, real)) =
+        found.filter(|(_, r)| o.kind.starts_with("AWS::KMS::") && r.get("KeyState").is_some())
+    {
         n.connection = None;
         return match &s.operation {
             // This is what deleting a key means. The rest is done by AWS.
@@ -275,6 +277,13 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
     };
 
     if let Some(op) = &s.operation {
+        if let Some(old) = m.old.as_ref().filter(|old| op == "empty" && old.as_str() != handle) {
+            return Err(Fault::new(
+                "BeingReplaced",
+                format!("it is {handle} now, and {old} has not gone yet"),
+            )
+            .fix("delete the objects of the old one in AWS. When it has gone, `empty` is clear again"));
+        }
         return operation(s, cloud, op, handle, real);
     }
     // A busy object refuses everything, so there is no point in asking.
@@ -296,7 +305,7 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
             m.old = None;
         } else {
             n.connection = Some(Connection::default());
-            return Ok(remove(s, d, "remove-old", &old, seconds(&c.delete)));
+            return Ok(remove_old(s, d, m, &old, seconds(&c.delete)));
         }
     }
 
@@ -348,8 +357,10 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
             && c.identifier.len() > 1
             && !changed.iter().any(|k| c.identifier.iter().any(|i| i == k));
         if named || several || depth::blocks(&o.kind, &want, &changed) {
-            return Ok(remove(s, d, "replace-remove", handle, seconds(&c.delete)));
+            let first = guarded(s, handle, real);
+            return Ok(first.unwrap_or_else(|| remove(s, d, "replace-remove", handle, seconds(&c.delete))));
         }
+        m.guard = guard(real).map(str::to_owned);
         m.old = Some(handle.into());
         m.new = Some(now);
         return create(s, d, c, &want, "replace-create", seconds(&c.create));
@@ -397,6 +408,15 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
             // counts how often it is put right. A lost mark that AWS does not keep is tried now and then.
             Some(at) if !(mine.is_empty() && (fix || mark && s.now > at + 3_600_000)) => {}
             _ => {
+                // The whole value is sent, so a nested line that was taken out of the file takes effect
+                // without any visible difference. A lifecycle rule without its prefix hits everything.
+                let whole = send.iter().find_map(|c| {
+                    let found = real.get(&c.name).cloned().unwrap_or_default();
+                    let wanted = c.value.clone()?;
+                    let x = Diff { path: c.name.clone(), wanted, found, certain: true };
+                    let same = x.wanted == x.found || !m.applied.contains_key(&c.name);
+                    (!same).then(|| depth::loses(&o.kind, &x)).filter(Loss::is_loss)
+                });
                 let sent = |x: &&&Diff| props.iter().any(|(k, _)| k == x.top());
                 let loss = mine
                     .iter()
@@ -422,7 +442,7 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
                     ));
                 }
                 let request = Value::map([("patch", Value::List(patch))]);
-                let loss = loss.or(dropped).unwrap_or(Loss::Nothing);
+                let loss = loss.or(whole).or(dropped).unwrap_or(Loss::Nothing);
                 n.drift = others.iter().map(|x| drift(x, correctable(d, &o.kind, x))).collect();
                 return Ok(call(
                     &step,
@@ -599,7 +619,7 @@ fn retire(
     }
     let Some((handle, real)) = found else {
         return Ok(match m.old.clone().filter(|_| !s.done.iter().any(|x| x.step == "remove-old")) {
-            Some(old) => remove(s, d, "remove-old", &old, seconds),
+            Some(old) => remove_old(s, d, m, &old, seconds),
             None => Step::Gone,
         });
     };
@@ -609,35 +629,49 @@ fn retire(
     if let Some(why) = busy(&o.kind, real) {
         return Ok(wait(15, why));
     }
-    let protected = ["DeletionProtection", "DeletionProtectionEnabled"]
-        .into_iter()
-        .find(|k| real.get(k).and_then(Value::as_bool) == Some(true));
-    if let Some(k) = protected {
-        if s.done.iter().any(|x| x.step == "unprotect" && s.now < x.at + LAG_MS) {
-            return Ok(wait(5, "the protection was switched off, and readings do not show it yet"));
-        }
-        let p = Value::map([
-            ("op", Value::text("add")),
-            ("path", Value::text(format!("/{k}"))),
-            ("value", Value::Bool(false)),
-        ]);
-        let loss = Loss::Named(
-            "the protection against being deleted. The delete itself is asked for separately".into(),
-        );
-        return Ok(call(
-            "unprotect",
-            Effect::Change,
-            Again::Token,
-            Some(handle),
-            loss,
-            900,
-            Value::map([("patch", Value::List(vec![p]))]),
-        ));
+    if let Some(step) = guarded(s, handle, real) {
+        return Ok(step);
     }
     if s.done.iter().any(|x| x.step == "delete" && s.now < x.at + LAG_MS) {
         return Ok(wait(5, "AWS has accepted the delete"));
     }
     Ok(remove(s, d, "delete", handle, seconds))
+}
+/// What protects this one against being deleted, if that is switched on.
+fn guard(real: &Value) -> Option<&'static str> {
+    let on = |k: &&str| real.get(k).and_then(Value::as_bool) == Some(true);
+    ["DeletionProtection", "DeletionProtectionEnabled"].into_iter().find(on)
+}
+/// The step before the delete, as long as the protection is on.
+fn guarded(s: &Subject, handle: &str, real: &Value) -> Option<Step> {
+    let k = guard(real)?;
+    if s.done.iter().any(|x| x.step == "unprotect" && s.now < x.at + LAG_MS) {
+        return Some(wait(5, "the protection was switched off, and readings do not show it yet"));
+    }
+    Some(unprotect("unprotect", handle, k))
+}
+fn unprotect(step: &str, handle: &str, k: &str) -> Step {
+    let p = Value::map([
+        ("op", Value::text("add")),
+        ("path", Value::text(format!("/{k}"))),
+        ("value", Value::Bool(false)),
+    ]);
+    let id = identifier(handle);
+    let loss = Loss::Named(format!(
+        "the protection of {id} against being deleted. The delete itself is asked for separately"
+    ));
+    let request = Value::map([("patch", Value::List(vec![p]))]);
+    call(step, Effect::Change, Again::Token, Some(handle), loss, 900, request)
+}
+/// The old one of a replacement goes: first its protection, then itself.
+fn remove_old(s: &Subject, d: &Definition, m: &mut Memory, old: &str, seconds: u32) -> Step {
+    if s.done.iter().any(|x| x.step == "unprotect-old") {
+        m.guard = None;
+    }
+    match &m.guard {
+        Some(k) => unprotect("unprotect-old", old, k),
+        None => remove(s, d, "remove-old", old, seconds),
+    }
 }
 /// Deletes one real object.
 fn remove(s: &Subject, d: &Definition, step: &str, handle: &str, seconds: u32) -> Step {
@@ -712,7 +746,11 @@ fn operation(s: &Subject, cloud: &InCloud, op: &str, handle: &str, real: &Value)
         effect,
         again,
         Some(handle),
-        known.loss.clone(),
+        match &known.loss {
+            // Whoever signs sees what is really meant, and not only the name in the files.
+            Loss::Named(what) => Loss::Named(format!("{what}, in {handle}")),
+            l => l.clone(),
+        },
         3600,
         Value::map([("operation", Value::text(op))]),
     ))
@@ -792,6 +830,10 @@ pub fn plan(
                 } else {
                     format!("{words}. The new one is made first, then its users move, then the old one goes")
                 };
+                if let Some(k) = guard(real) {
+                    l.why +=
+                        &format!(". `{k}` is on, and somebody must agree to switch it off for the old one");
+                }
                 if d.holds_data {
                     l.loss = Loss::Named(format!("{}: {}", o.label(), c.data_why));
                 }
@@ -810,6 +852,29 @@ pub fn plan(
     }
     let blind =
         kermanich_types::get(&o.kind).map(|d| d.changes(&b.object.spec, &after.spec)).unwrap_or_default();
+    // Taken out of the file, so the real object shows no difference to what is still written.
+    for x in blind.iter().filter(|x| x.readable) {
+        let path = x.path.strip_prefix("spec.").unwrap_or(&x.path);
+        let top = path.split('.').next().unwrap_or_default();
+        if all.iter().any(|a| a.top() == top) || out.iter().any(|l| l.path == format!("spec.{top}")) {
+            continue;
+        }
+        let value = |o: &Object| o.spec.get(top).cloned().unwrap_or_default();
+        let diff = Diff {
+            path: top.into(),
+            wanted: value(after),
+            found: real.get(top).cloned().unwrap_or_default(),
+            certain: true,
+        };
+        if diff.wanted == diff.found {
+            continue;
+        }
+        let mut l = line(Action::Change);
+        l.path = format!("spec.{top}");
+        (l.before, l.after) = (value(&b.object), diff.wanted.clone());
+        l.loss = depth::loses(&o.kind, &diff);
+        out.push(l);
+    }
     for x in blind.iter().filter(|x| !x.readable) {
         let mut l = line(Action::Change);
         (l.path, l.after) = (x.path.clone(), x.after.clone());

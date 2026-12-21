@@ -36,18 +36,30 @@ pub struct Client {
     transport: Arc<dyn Transport>,
     pub clock: Clock,
     budget: Budget,
-    /// A person has read the whole list of types that hold data. Without that nothing is written to a
-    /// real account.
+    /// Somebody has signed at least one group of the list of types that hold data. Each type is
+    /// checked on its own before a write as well.
     pub reviewed: bool,
 }
 impl Client {
     pub fn new(transport: Arc<dyn Transport>, clock: Clock, budget: Budget, reviewed: bool) -> Client {
         Client { transport, clock, budget, reviewed }
     }
+    /// Why nothing of this kind may be written here, if so: its group of the data list is not signed.
+    pub fn locked_for(&self, kind: &str) -> Option<String> {
+        if self.transport.is_simulation() {
+            return None;
+        }
+        let signed = crate::decide::definition(kind).is_ok_and(|(_, c)| c.reviewed);
+        (!signed).then(|| {
+            format!("nobody has signed the group of {kind} in the list of types that hold data, so it is not written to a real account")
+        })
+    }
     /// Why nothing may be written here, if so.
     pub fn locked(&self) -> Option<&'static str> {
         let open = self.reviewed || self.transport.is_simulation();
-        (!open).then_some("nobody has reviewed the whole list of types that hold data, so nothing is written to a real account")
+        (!open).then_some(
+            "no group of the list of types that hold data is signed, so nothing is written to a real account",
+        )
     }
 
     pub async fn call(

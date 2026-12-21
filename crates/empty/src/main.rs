@@ -58,6 +58,9 @@ async fn main() -> ExitCode {
 async fn run(a: Args) -> Result<bool, String> {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let runs = match (a.run, a.older_than_hours) {
+        (Some(r), _) if Runs::number(&r).is_none() => {
+            return Err(format!("{r} is no test run. Their names are trial-<number>"));
+        }
         (Some(r), _) => Runs::One(r),
         (None, Some(h)) => Runs::Before((now() / 1000).saturating_sub(h.saturating_mul(3600))),
         _ => return Err("name a run or an age".into()),

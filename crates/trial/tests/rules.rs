@@ -507,6 +507,7 @@ impl Transport for LooksReal {
     }
 }
 #[tokio::test(start_paused = true)]
+/// Queues stand in a group of the data list that nobody has signed.
 async fn a_real_account_is_only_read_until_a_person_has_reviewed_the_list() {
     let mut t = trial(10);
     let seen = Arc::new(Mutex::new(vec![]));
@@ -517,7 +518,6 @@ async fn a_real_account_is_only_read_until_a_person_has_reviewed_the_list() {
     let specs = [
         ("AWS::SQS::Queue/new", json!({})),
         ("AWS::SQS::Queue/old", json!({"_adopt": q, "QueueName": "theirs", "DelaySeconds": 9})),
-        ("AWS::KMS::Key/k", json!({})),
     ];
     target.apply(&life, &specs).await;
     tokio::time::sleep(3 * HOUR).await;
@@ -527,7 +527,7 @@ async fn a_real_account_is_only_read_until_a_person_has_reviewed_the_list() {
     assert_eq!(seen.iter().filter(write).collect::<Vec<_>>(), Vec::<&String>::new());
     assert!(seen.iter().any(|s| s.contains(".GetResource")), "nothing was even read");
     let o = life.object("AWS::SQS::Queue/new").unwrap();
-    assert!(said(&o, "Ready").contains("nobody has reviewed"), "{}", said(&o, "Ready"));
+    assert!(said(&o, "Ready").contains("nobody has signed"), "{}", said(&o, "Ready"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -649,4 +649,125 @@ async fn a_day_with_very_many_objects() {
 }
 fn said_drift(o: &Object) -> bool {
     o.condition("Drift").is_some_and(|c| c.answer == Answer::Yes)
+}
+
+/// Without its prefix the same rule deletes everything. Nothing else in the file has changed.
+#[tokio::test(start_paused = true)]
+async fn a_line_taken_out_of_a_rule_that_deletes_needs_a_person() {
+    let t = trial(21);
+    let target = Target::new(&t, "  manage: true\n");
+    let life = t.machine.start();
+    let label = "AWS::S3::Bucket/b";
+    let bucket = |prefix: bool| {
+        let mut rule = json!({"Id": "tmp", "Status": "Enabled", "ExpirationInDays": 7});
+        if prefix {
+            rule["Prefix"] = json!("tmp/");
+        }
+        json!({"LifecycleConfiguration": {"Rules": [rule]}})
+    };
+    target.apply(&life, &[(label, bucket(true))]).await;
+    // The first rule counts too, and somebody agrees to it.
+    minutes(5).await;
+    let _ = life.permit(label).await;
+    life.settled(&target.id, HOUR).await.unwrap();
+    let plan = life.apply(&target.files(&[(label, bucket(false))]), "targets/test").await.unwrap();
+    assert!(plan.lines.iter().any(|l| l.loss.is_loss()), "the plan shows it: {:?}", plan.lines);
+    minutes(10).await;
+    let rule = |l: &Life| real(&t, l, label).unwrap().model["LifecycleConfiguration"]["Rules"][0].clone();
+    assert_eq!(rule(&life)["Prefix"], "tmp/", "sent without asking");
+    assert_eq!(life.permit(label).await.unwrap().len(), 1);
+    minutes(10).await;
+    assert!(rule(&life)["Prefix"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_replacement_everything_means_the_new_one() {
+    let t = trial(22);
+    let sim = t.sim.as_ref().unwrap();
+    let (vpc, mut subnets) =
+        (t.hand.make("AWS::EC2::VPC", json!({"CidrBlock": "10.0.0.0/16"})).await.unwrap(), vec![]);
+    for (i, z) in ["a", "b"].iter().enumerate() {
+        let m = json!({"VpcId": vpc, "CidrBlock": format!("10.0.{i}.0/24"), "AvailabilityZone": format!("{REGION}{z}")});
+        subnets.push(t.hand.make("AWS::EC2::Subnet", m).await.unwrap());
+    }
+    let target = Target::new(&t, "  manage: true\n");
+    let (b, db) = ("AWS::S3::Bucket/b", "AWS::RDS::DBInstance/db");
+    let specs = |n: &str| {
+        [
+            ("AWS::RDS::DBSubnetGroup/g", json!({"DBSubnetGroupDescription": "d", "SubnetIds": subnets})),
+            (
+                db,
+                json!({"Engine": "postgres", "DBInstanceClass": "db.t4g.micro", "AllocatedStorage": "20", "MasterUsername": format!("main{n}"), "ManageMasterUserPassword": true, "DeletionProtection": true, "DBSubnetGroupName": {"from": "AWS::RDS::DBSubnetGroup/g"}}),
+            ),
+            (b, json!({"BucketName": format!("{}-data-{n}", t.run)})),
+        ]
+    };
+    let life = t.machine.start();
+    target.apply(&life, &specs("one")).await;
+    life.settled(&target.id, 2 * HOUR).await.unwrap();
+    let (db1, b1) = (real(&t, &life, db).unwrap().id, real(&t, &life, b).unwrap().id);
+    sim.put_file(&b1, "old", b"x");
+    target.apply(&life, &specs("two")).await;
+    minutes(60).await;
+    let (db2, b2) = (real(&t, &life, db).unwrap().id, real(&t, &life, b).unwrap().id);
+    assert!(db1 != db2 && b1 != b2, "both were replaced: {db1} {db2} {b1} {b2}");
+    sim.put_file(&b2, "moved", b"x");
+    let exists = |kind: &str, id: &str| sim.objects().iter().any(|o| o.kind == kind && o.id == id);
+    assert!(exists(DATABASE, &db1), "removed without asking");
+    // Both old ones may go. The database goes, and the bucket is not empty.
+    for l in [db, b] {
+        assert!(!life.permit(l).await.unwrap().is_empty(), "{l}");
+    }
+    minutes(30).await;
+    assert!(exists(DATABASE, &db1), "only its protection is off");
+    assert!(!life.permit(db).await.unwrap().is_empty());
+    minutes(90).await;
+    assert_eq!(real(&t, &life, db).map(|o| o.id), Some(db2), "the object follows the old one");
+    assert!(!exists(DATABASE, &db1));
+    let o = life.object(b).unwrap();
+    assert!(said(&o, "Ready").contains(&b1), "it names the old bucket: {}", said(&o, "Ready"));
+    let empty = Request::Operate { namespace: "/test".into(), label: b.into(), operation: "empty".into() };
+    let _ = life.ask(empty).await;
+    minutes(10).await;
+    let _ = life.permit(b).await;
+    minutes(10).await;
+    assert_eq!((sim.files(&b1), sim.files(&b2)), (1, 1), "neither is emptied");
+}
+
+/// Changes are turned away, as often as the number says.
+struct NoChanges(Arc<dyn Transport>, std::sync::atomic::AtomicUsize);
+impl Transport for NoChanges {
+    fn send(&self, host: String, r: Sent) -> BoxFuture<'_, Result<Response, CallError>> {
+        let change = r.header("x-amz-target").is_some_and(|t| t.ends_with(".UpdateResource"));
+        let left = self.1.try_update(Relaxed, Relaxed, |n| if change { n.checked_sub(1) } else { None });
+        if left.is_ok() {
+            return Box::pin(async { Err(CallError::NotSent("no right to do this".into())) });
+        }
+        self.0.send(host, r)
+    }
+    fn is_simulation(&self) -> bool {
+        true
+    }
+}
+/// Nobody fights. The correction has only never worked so far.
+#[tokio::test(start_paused = true)]
+async fn a_correction_counts_only_when_it_worked() {
+    let mut t = trial(23);
+    let broken = Arc::new(NoChanges(t.machine.transport.clone(), 0.into()));
+    t.machine.transport = broken.clone();
+    let target = Target::new(&t, "  manage: true\n  drift: correct\n");
+    let life = t.machine.start();
+    let label = "AWS::SQS::Queue/q";
+    target.apply(&life, &[(label, json!({"DelaySeconds": 3}))]).await;
+    life.settled(&target.id, HOUR).await.unwrap();
+    let id = real(&t, &life, label).unwrap().id;
+    broken.1.store(12, Relaxed);
+    assert!(t.sim.as_ref().unwrap().edit(REGION, QUEUE, &id, |m| m["DelaySeconds"] = json!(77)));
+    let life = again(&t, life).await;
+    minutes(120).await;
+    assert_eq!(broken.1.load(Relaxed), 0, "it was tried again and again");
+    let o = life.object(label).unwrap();
+    assert!(!said(&o, "Drift").contains("Fighting"), "{}", said(&o, "Drift"));
+    assert_eq!(real(&t, &life, label).unwrap().model["DelaySeconds"].as_f64(), Some(3.0));
+    assert_eq!(DriftRow::load(&life.view(), &o.id).corrected.len(), 1);
 }

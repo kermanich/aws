@@ -33,10 +33,14 @@ pub struct Aws {
     recent: Mutex<Vec<(String, String, u64)>>,
     /// How many tokens of one intent have been used up. After a restart they are walked through again.
     rounds: Mutex<HashMap<String, u32>>,
+    /// By token: what a search has read and what is not ours. A search that was cut off goes on there.
+    foreign: Mutex<HashMap<String, HashSet<String>>>,
 }
 impl Aws {
     pub fn new(transport: Arc<dyn Transport>, clock: Clock, budget: Budget, most: usize) -> Aws {
-        let reviewed = kermanich_types::package("aws").is_some_and(|p| p.head.unreviewed == 0);
+        // Something may be written once a group is signed. Which types, says each type itself.
+        let reviewed = kermanich_types::package("aws")
+            .is_some_and(|p| p.kinds().any(|k| decide::definition(k).is_ok_and(|(_, c)| c.reviewed)));
         Aws {
             client: Client::new(transport, clock, budget, reviewed),
             most,
@@ -44,6 +48,7 @@ impl Aws {
             known: Mutex::default(),
             recent: Mutex::default(),
             rounds: Mutex::default(),
+            foreign: Mutex::default(),
         }
     }
 }

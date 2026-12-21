@@ -55,11 +55,14 @@ pub enum Runs {
 impl Runs {
     fn has(&self, run: &str) -> bool {
         match self {
-            Runs::One(r) => r == run,
-            Runs::Before(t) => {
-                run.strip_prefix("trial-").and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n < *t)
-            }
+            // The same tag names the installation on everything that a real one owns.
+            Runs::One(r) => r == run && Runs::number(run).is_some(),
+            Runs::Before(t) => Runs::number(run).is_some_and(|n| n < *t),
         }
+    }
+    /// Only a test run has such a name.
+    pub fn number(run: &str) -> Option<u64> {
+        run.strip_prefix("trial-")?.parse().ok()
     }
     fn marks(&self, all: &BTreeMap<String, Value>) -> bool {
         [HAND, CORE].iter().filter_map(|k| all.get(*k)?.as_text()).any(|v| self.has(v))

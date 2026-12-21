@@ -119,6 +119,8 @@ pub fn definition(schema: &Json, extra: &Extra) -> Result<Definition, String> {
         data: extra.data,
         data_why: extra.why.clone(),
         read_only: (!r.strange.is_empty()).then(|| r.strange.join("; ")),
+        // The builder sets it from the data list.
+        reviewed: false,
     };
     Ok(Definition {
         name: format!("aws/{kind}"),
