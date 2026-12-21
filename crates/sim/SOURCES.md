@@ -59,3 +59,23 @@ The simulation must behave like AWS and not like our engine wants AWS to be. Eac
 
 - boto3, AWS's own client for Python, talks to it (`tests/boto.rs`). It shows that the wire formats are right, not that the behaviour is.
 - The engine also runs against moto 5.2.7 (Apache-2.0), which others wrote: STS, emptying S3 buckets with versions, tags, KMS and RDS operations. moto has no Cloud Control, so **creating and changing through Cloud Control is confirmed only by our own simulation.**
+
+## Load balancers (network)
+
+API reference `2015-12-01` and the user guide for Network Load Balancers, read on 2026-12-21.
+
+| Behaviour | Ground |
+|---|---|
+| One subnet for each zone; subnets and groups have to exist | API, `CreateLoadBalancer` |
+| Security groups cannot be added to a balancer that was made without one | guide, "Update the security groups" |
+| All of them cannot be taken away either | **guess** |
+| `internet-facing` in a VPC without an internet gateway is refused | **guess**: seen in many reports, not in the reference |
+| Readings show every attribute, also those that nobody wrote. Usual values | API, `LoadBalancerAttribute`, `TargetGroupAttribute` |
+| `preserve_client_ip.enabled` is off for `ip` targets over TCP | guide, "Client IP preservation" |
+| Public addresses are no targets | guide, "Register targets"; only private ranges and 100.64.0.0/10 |
+| A target that was taken out is still named while it drains, 300 s | API, `DescribeTargetHealth`. That Cloud Control passes it on is a **guess** |
+| A target group belongs to one balancer, and cannot be deleted while a listener uses it | API, errors of `CreateListener` and `DeleteTargetGroup` |
+| Deleting a balancer deletes its listeners. Deletion protection refuses it | API, `DeleteLoadBalancer` |
+| Zone of the DNS name in Frankfurt, `Z3F0SRJ5LGBH90` | general reference, endpoints |
+| 90 to 240 s until a balancer exists | **guess** |
+| Health checks and connections | not simulated |

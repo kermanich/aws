@@ -21,7 +21,10 @@ fn set_up(reader: &str) -> (Broker, Aws) {
         sim.make("global", "AWS::IAM::Role", json!({"RoleName": r, "AssumeRolePolicyDocument": trust}))
             .unwrap();
     }
-    let key = std::env::temp_dir().join(format!("kermanich-broker-test-{}", std::process::id()));
+    // One file per call: tests run at the same time, and one must not read the file that another is writing.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let key = std::env::temp_dir().join(format!("kermanich-broker-test-{}-{n}", std::process::id()));
     std::fs::write(&key, "AKIABROKER s3cret\n").unwrap();
     let text = format!(
         "aws:\n  \"123456789012\":\n    reader: {reader}\n    writer: w\n    key: {}\n",

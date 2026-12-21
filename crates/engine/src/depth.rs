@@ -88,6 +88,8 @@ const HARMLESS: &[(&str, &[&str])] = &[
             "VisibilityTimeout",
         ],
     ),
+    // Its name is what outsiders rely on, and that stays.
+    ("AWS::ElasticLoadBalancingV2::LoadBalancer", &["SecurityGroups", "Subnets"]),
     ("AWS::DynamoDB::Table", &["BillingMode", "ProvisionedThroughput", "TableClass"]),
 ];
 /// Such a name means that something is deleted after a time, or that a backup ends. In any type.

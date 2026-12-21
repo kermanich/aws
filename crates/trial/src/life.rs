@@ -30,7 +30,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, task::JoinSet};
 
 /// Build 3 has no secrets of its own objects here.
-struct NoCourier;
+pub struct NoCourier;
 impl Courier for NoCourier {
     fn ask(&self, _: secrets::Request) -> BoxFuture<'_, Result<secrets::Reply, Fault>> {
         Box::pin(async { Err(Fault::new("NotHere", "the final test has no courier")) })
@@ -40,6 +40,12 @@ struct NoSources;
 impl Sources for NoSources {
     fn look<'a>(&'a self, _: &'a [Applied]) -> BoxFuture<'a, Vec<Look>> {
         Box::pin(async { vec![] })
+    }
+}
+struct NoReader;
+impl kermanich_control::issuer::Reader for NoReader {
+    fn read<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async { Err("the final test reads no public address".into()) })
     }
 }
 struct InHere(Arc<Broker>);
@@ -60,6 +66,8 @@ pub struct Machine {
     pub installation: String,
     /// At most this many databases.
     pub most: usize,
+    pub courier: Arc<dyn Courier>,
+    pub authorities: builtin::aws::certificate::Authorities,
 }
 pub struct Life {
     pub api: Arc<Api>,
@@ -78,7 +86,8 @@ impl Machine {
             db: db.clone(),
             installation: self.installation.clone(),
             nodes,
-            courier: Arc::new(NoCourier),
+            courier: self.courier.clone(),
+            authorities: self.authorities.clone(),
             up_since: self.world.now(),
         };
         let budgets = Budgets::new(self.world.clone());
@@ -111,7 +120,20 @@ impl Machine {
             engines.clone(),
             self.installation.clone(),
         ));
-        Life { api: Arc::new(Api { c, planner, syncer, promoter: None, archive: None }), db, engines, _tasks: tasks }
+        Life {
+            api: Arc::new(Api {
+                alerts: kermanich_control::alerts::Alerts::new(c.clone(), Arc::new(NoWayOut)),
+                c,
+                planner,
+                syncer,
+                promoter: None,
+                archive: None,
+                reader: Arc::new(NoReader),
+            }),
+            db,
+            engines,
+            _tasks: tasks,
+        }
     }
 }
 impl Life {
@@ -218,5 +240,28 @@ impl Life {
             out.push(*o);
         }
         Ok(out)
+    }
+}
+
+/// The bench sends no alert anywhere: a call or a mail is refused, so a test sees it fail and nothing leaves.
+struct NoWayOut;
+impl kermanich_control::alerts::Outward for NoWayOut {
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: Vec<u8>,
+    ) -> kermanich_proto::BoxFuture<'a, Result<u16, String>> {
+        Box::pin(async { Err("the bench sends no alerts".to_owned()) })
+    }
+    fn mail<'a>(
+        &'a self,
+        _: &'a kermanich_github::mail::Mail,
+    ) -> kermanich_proto::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("the bench sends no mail".to_owned()) })
+    }
+    fn silent(&self) -> Vec<kermanich_control::alerts::Silent> {
+        vec![]
     }
 }

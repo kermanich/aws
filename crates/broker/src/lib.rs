@@ -18,6 +18,8 @@ pub enum Proof {
     Key(PathBuf),
     /// A file with a token of an identity provider that AWS trusts. It is read again for each use.
     Token(PathBuf),
+    /// The same as in `Key`, held by a program that got it another way. No file can ask for it.
+    Held(Hidden),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Account {
@@ -121,6 +123,7 @@ impl Broker {
                 ("AssumeRoleWithWebIdentity", None)
             }
             Proof::Key(p) => ("AssumeRole", Some(read(p)?)),
+            Proof::Held(k) => ("AssumeRole", Some(k.clone())),
         };
         let (host, region) = host("sts", &place.region);
         let mut r = request(Body::Form { action, version: "2011-06-15", fields });

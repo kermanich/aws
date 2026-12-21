@@ -25,6 +25,9 @@ kermanich-aws-empty = { path = "crates/empty" }
 kermanich-sign = { path = "../sdk/crates/sign" }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize", "alloc"] }
 kermanich-control = { path = "../core/crates/control" }
+kermanich-github = { path = "../core/crates/github" }
+kermanich-acme = { path = "../core/crates/acme" }
+kermanich-courier = { path = "../core/crates/courier" }
 kermanich-store = { path = "../core/crates/store" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

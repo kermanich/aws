@@ -4,6 +4,7 @@
 //! expects. `SOURCES.md` names the source of each behaviour, and says where there was none and we
 //! had to choose. Nothing here uses the type package or the engine.
 mod control;
+mod elb;
 pub mod http;
 mod iam;
 mod kms;

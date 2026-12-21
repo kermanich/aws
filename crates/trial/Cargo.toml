@@ -12,6 +12,7 @@ kermanich-aws-sim.workspace = true
 kermanich-aws-types.workspace = true
 kermanich-aws-wire.workspace = true
 kermanich-control.workspace = true
+kermanich-github.workspace = true
 kermanich-sign.workspace = true
 ed25519-dalek.workspace = true
 kermanich-store.workspace = true
@@ -23,5 +24,8 @@ serde_json.workspace = true
 fastrand.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 clap.workspace = true
+[dev-dependencies]
+kermanich-acme = { workspace = true, features = ["sim"] }
+kermanich-courier.workspace = true
 [lints]
 workspace = true

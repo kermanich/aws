@@ -1,6 +1,6 @@
 //! AWS Cloud Control API, version 2021-09-30. Model: `cloudcontrol/service/2021-09-30`, behaviour:
 //! user guide, pages "resource-operations-*".
-use crate::{Answer, Call, Fail, HOUR, SECOND, World, fail, iam, patch, schema, schemas, types};
+use crate::{Answer, Call, Fail, HOUR, SECOND, World, elb, fail, iam, patch, schema, schemas, types};
 use serde_json::{Value as Json, json};
 
 #[derive(Clone, Debug)]
@@ -131,7 +131,7 @@ pub(crate) fn call(w: &mut World, c: &Call, action: &str) -> Result<Answer, Fail
             let id = text("Identifier");
             match w.seen(&place, &kind, &id, c.now) {
                 Some(m) => {
-                    let m = types::readable(schema, m);
+                    let m = types::readable(schema, &elb::read(m, c.now));
                     ok(
                         json!({"TypeName": kind, "ResourceDescription": {"Identifier": id, "Properties": m.to_string()}}),
                     )

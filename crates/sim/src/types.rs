@@ -1,6 +1,6 @@
 //! What the services do with a model: values they choose, values they rewrite, names that are taken,
 //! things that depend on each other. Ten types in depth, all others from their schema alone.
-use crate::{Fail, Gone, Object, SECOND, World, fail, iam, kms, rds, s3, schema, schemas};
+use crate::{Fail, Gone, Object, SECOND, World, elb, fail, iam, kms, rds, s3, schema, schemas};
 use fastrand::Rng;
 use serde_json::{Map, Value as Json, json};
 
@@ -81,6 +81,7 @@ pub(crate) fn duration(w: &mut World, kind: &str, handler: &str) -> u64 {
         (DATABASE, _) => (120, 400),
         (k, _) if k.starts_with("AWS::RDS::DBCluster") => (120, 600),
         (ROLE | KEY, "create") => (8, 25),
+        (elb::BALANCER, "create") => elb::PROVISION,
         _ => (1, 12),
     };
     (w.rng.u64(a * SECOND..=b * SECOND) as f64 * w.set.slow) as u64
@@ -231,6 +232,9 @@ impl World {
             }
         }
         self.fill(region, region, kind, &mut m, now, false)?;
+        if kind == elb::TARGETS {
+            elb::drain(&mut m, &old, now);
+        }
         let until = now + self.lag(self.set.read_lag);
         if let Some(o) = self.real_mut(region, kind, id) {
             o.before = Some((Some(std::mem::replace(&mut o.model, Json::Object(m))), until));
@@ -270,6 +274,9 @@ impl World {
         }
         if kind == DATABASE {
             rds::gone(self, &object);
+        }
+        if kind == elb::BALANCER {
+            elb::gone(self, id);
         }
         let (read, list) = (now + self.lag(self.set.read_lag), now + self.lag(self.set.list_lag));
         self.gone.push(Gone { object, read_until: read, list_until: list });
@@ -462,6 +469,12 @@ impl World {
                 m.insert("KeyPolicy".into(), d);
             }
             BUCKET => s3::fill(self, at, m, new)?,
+            elb::BALANCER | elb::TARGETS | elb::LISTENER => {
+                let id = schema::top(&schemas()[kind], "primaryIdentifier");
+                let old = id.first().filter(|_| !new).map(|k| get(m, k));
+                let old = old.and_then(|id| self.real(at, kind, &id)).map(|o| o.model.clone());
+                elb::fill(self, at, kind, m, old.as_ref())?;
+            }
             QUEUE => {
                 if new {
                     let fifo = m.get("FifoQueue") == Some(&json!(true));
@@ -628,13 +641,14 @@ pub(crate) fn may_delete(w: &World, region: &str, kind: &str, id: &str, first: b
     };
     match kind {
         VPC if uses(&[SUBNET, GROUP, "AWS::EC2::RouteTable"]) => depends(),
-        SUBNET if uses(&[SUBNETS, FUNCTION, "AWS::EC2::Instance"]) => depends(),
+        SUBNET if uses(&[SUBNETS, FUNCTION, "AWS::EC2::Instance", elb::BALANCER]) => depends(),
         GROUP if o.by_aws => fail(
             400,
             "InvalidRequest",
             "the specified group: \"default\" cannot be deleted by a user (CannotDelete)",
         ),
-        GROUP if uses(&[GROUP, DATABASE, FUNCTION]) => depends(),
+        GROUP if uses(&[GROUP, DATABASE, FUNCTION, elb::BALANCER]) => depends(),
+        elb::BALANCER | elb::TARGETS => elb::may_delete(w, region, o),
         SUBNETS if uses(&[DATABASE]) => fail(
             400,
             "InvalidRequest",

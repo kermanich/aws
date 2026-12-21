@@ -441,6 +441,11 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
                         format!("AWS offers no way to change {} in place", o.kind),
                     ));
                 }
+                // From here on nobody knows which of the two values AWS has, until this has been seen to work.
+                // If the file goes back to the old one meanwhile, that is a change as well.
+                for c in &send {
+                    m.applied.insert(c.name.clone(), String::new());
+                }
                 let request = Value::map([("patch", Value::List(patch))]);
                 let loss = loss.or(whole).or(dropped).unwrap_or(Loss::Nothing);
                 n.drift = others.iter().map(|x| drift(x, correctable(d, &o.kind, x))).collect();

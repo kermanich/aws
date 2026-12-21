@@ -2,7 +2,7 @@
 //! difference, and what nobody wrote is not one either.
 use kermanich_model::{
     Compare, Definition, Field, Type, Value,
-    cloud::{document, same, tidy},
+    cloud::{document, is_settings, same, settings, tidy},
     value::Map,
 };
 use serde::{Deserialize, Serialize};
@@ -107,7 +107,12 @@ pub fn diffs(d: &Definition, wanted: &Value, real: &Value, m: &Memory) -> Vec<Di
             }
             continue;
         }
-        walk(f, v, r, k, m, &mut out);
+        // Only the settings that somebody wrote. All others are what AWS usually takes.
+        if is_settings(k, f) && v.is_known() {
+            walk(f, v, &settings(v, r), k, m, &mut out);
+        } else {
+            walk(f, v, r, k, m, &mut out);
+        }
     }
     out
 }

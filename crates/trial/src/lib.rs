@@ -113,13 +113,15 @@ impl Trial {
             urgency: Urgency::PersonWaits,
         };
         let machine = Machine {
-            store: MemoryStore::default(),
+            store: MemoryStore::of_format(kermanich_proto::version::FORMAT),
             world,
             transport,
             accounts,
             place,
             installation: run.clone(),
             most: 4,
+            courier: Arc::new(life::NoCourier),
+            authorities: Default::default(),
         };
         let rng = std::sync::Mutex::new(fastrand::Rng::with_seed(options.seed));
         Ok(Trial {
