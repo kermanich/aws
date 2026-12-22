@@ -6,7 +6,8 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 
-const MOST: usize = 2 << 30;
+/// For all tests of a program together. On 24 threads they run at once and need over 2 GiB.
+const MOST: usize = 6 << 30;
 static USED: AtomicUsize = AtomicUsize::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 

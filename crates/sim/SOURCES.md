@@ -94,5 +94,9 @@ API reference `2016-11-15` and the EBS user guide, read on 2026-12-21.
 | Detach of a disk that is still mounted hangs | API, `DetachVolume` (`busy`). That Cloud Control gives up after 10 minutes is a **guess** |
 | `StopInstances`: `stopping`, then `stopped`. The answer has no `…Result` around it | API, `StopInstances`, `InstanceState` |
 | A terminated instance lets go of its disks, and is told for less than an hour more | API, `DescribeInstances`. The first half also from the user guide |
+| `DescribeInstances` lists the disk an instance starts from and those attached, under `blockDeviceMapping`, with `rootDeviceName` | API, `DescribeInstances`, `Instance`, `InstanceBlockDeviceMapping` |
+| The name of the disk it starts from, `/dev/xvda` | **guess**: it depends on the image |
+| The subnet decides the zone of an instance | API, `RunInstances` (`SubnetId`) |
+| A new launch template has a first version, and an ID | API, `CreateLaunchTemplate`, `LaunchTemplate`. That the ID starts with `lt-` and the first version is 1 and the default is a **guess** |
 | How Cloud Control words these errors | **guess**: code and text as EC2 gives them |
 | Content of a disk, and who has it mounted | not simulated. The test says it |

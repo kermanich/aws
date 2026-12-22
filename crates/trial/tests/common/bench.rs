@@ -151,7 +151,7 @@ impl Bench {
                     "memory_bytes": 1u64 << 30, "slots": 10, "address": address,
                     "endpoint": format!("10.0.1.{n}:51820"),
                 });
-                NodeRow { rev: 0, hello: serde_json::from_value(hello).unwrap() }
+                NodeRow { rev: 0, hello: serde_json::from_value(hello).unwrap(), booted: 0 }
             });
             f(&mut m, &mut row.hello);
             let mut tx = db.tx("test");

@@ -242,6 +242,18 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
             .fix("remove it from this target, or remove the mark in the other installation first"));
         }
     }
+    // What a machine group needs for the exception of the gate: our mark as AWS shows it, and the disks.
+    if o.kind == INSTANCE && !matches!(n.status, Value::Map(_)) {
+        n.status = Value::Map(Default::default());
+    }
+    if let (INSTANCE, Some((_, real)), Value::Map(st)) = (o.kind.as_str(), found, &mut n.status) {
+        let mine = owner(c, real) == (Some(s.installation.clone()), Some(o.id.to_string()));
+        st.insert("marked".into(), Value::Bool(mine));
+        match real.get(ATTACHED_DISKS) {
+            Some(x) => st.insert("attachedDisks".into(), x.clone()),
+            None => st.remove("attachedDisks"),
+        };
+    }
     if let Some((h, real)) =
         found.filter(|(_, r)| o.kind.starts_with("AWS::KMS::") && r.get("KeyState").is_some())
     {
@@ -644,7 +656,7 @@ fn retire(
     if s.done.iter().any(|x| x.step == "delete" && s.now < x.at + LAG_MS) {
         return Ok(wait(5, "AWS has accepted the delete"));
     }
-    if let Some(machine) = &s.machine {
+    if let Some(machine) = s.machine.as_ref().filter(|_| o.kind == "AWS::EC2::VolumeAttachment") {
         return detach(s, machine, handle, real, seconds);
     }
     Ok(remove(s, d, "delete", handle, seconds))
@@ -685,6 +697,9 @@ fn detach(s: &Subject, m: &Machine, handle: &str, real: &Value, seconds: u32) ->
 }
 /// Added to the reading of an attachment that is to go.
 pub const MACHINE_STATE: &str = "InstanceState";
+/// Added to the reading of an instance that is to go: disks attached besides its own.
+pub const ATTACHED_DISKS: &str = "AttachedDisks";
+pub const INSTANCE: &str = "AWS::EC2::Instance";
 /// The step that stops a machine which may still write.
 pub const STOP: &str = "stop-machine";
 
@@ -978,7 +993,7 @@ mod tests {
     }
     const HANDLE: &str = "123456789012/eu-central-1/vol-0a|i-0b";
     fn machine(instance: &str, released: bool) -> Machine {
-        Machine { name: "m1".into(), instance: instance.into(), released }
+        Machine { name: "m1".into(), instance: instance.into(), released, free: false }
     }
     fn state(s: &str) -> Value {
         Value::map([(MACHINE_STATE, Value::text(s))])

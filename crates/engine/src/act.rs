@@ -61,7 +61,14 @@ impl Aws {
         }
         match self.patient(|| self.get(c, &s.object.kind, identifier(h))).await {
             Ok(Some(mut values)) => {
-                let leaves = s.object.state == kermanich_model::State::Retiring && s.machine.is_some();
+                let retiring = s.object.state == kermanich_model::State::Retiring;
+                if let (true, decide::INSTANCE, Value::Map(m)) = (retiring, s.object.kind.as_str(), &mut values) {
+                    // Missing when it cannot be read: then the gate asks for a signature.
+                    if let Ok(Some(n)) = self.extra_disks(c, identifier(h)).await {
+                        m.insert(decide::ATTACHED_DISKS.into(), Value::from(n as i64));
+                    }
+                }
+                let leaves = retiring && s.machine.is_some() && s.object.kind == "AWS::EC2::VolumeAttachment";
                 if let (true, Value::Map(m), Some((_, i))) = (leaves, &mut values, h.rsplit_once('|')) {
                     match self.machine_state(c, i).await {
                         Ok(x) => m.insert(decide::MACHINE_STATE.into(), Value::text(x)),
@@ -89,9 +96,41 @@ impl Aws {
             Err(e) => Err(e),
         }
     }
+    /// Disks attached to an instance besides the one it starts from. `None`: AWS does not know it.
+    async fn extra_disks(&self, c: &InCloud, id: &str) -> Result<Option<usize>, CallError> {
+        let ask = [("InstanceId.1", id)];
+        let r = self.patient(|| self.client.query(c, "ec2", "DescribeInstances", &ask)).await;
+        match r {
+            Ok(x) => {
+                let mut all = x.find("instancesSet").into_iter().flat_map(|s| s.all("item"));
+                let Some(one) = all.find(|i| i.text("instanceId") == id) else { return Ok(None) };
+                let root = one.text("rootDeviceName");
+                let disks = one.get("blockDeviceMapping").into_iter().flat_map(|m| m.all("item"));
+                Ok(Some(disks.filter(|d| d.text("deviceName") != root).count()))
+            }
+            Err(e) if e.code() == "InvalidInstanceID.NotFound" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// The last look before a machine of a group goes without a signature: does it still hold no disk?
+    async fn holds_disks(&self, p: &Perform, c: &InCloud, id: &str) -> Option<Outcome> {
+        if p.subject.object.kind != decide::INSTANCE || !p.subject.machine.as_ref().is_some_and(|m| m.free) {
+            return None;
+        }
+        let f = |text: String| {
+            let f = Fault::new("NeedsSignature", text).fix("sign the delete of the machine, or detach the disk first");
+            Some(Outcome::Refused { fault: f, permanent: false })
+        };
+        match self.extra_disks(c, id).await {
+            Ok(Some(0)) => None,
+            Ok(Some(n)) => f(format!("{n} disks are attached to {id}, so it is not deleted without a signature")),
+            Ok(None) => f(format!("AWS does not show {id}, so its disks cannot be counted")),
+            Err(e) => Some(self.failed_read(&e)),
+        }
+    }
     /// The last look before a disk leaves its machine: is the proof still good? `None`: it is.
     async fn may_still_write(&self, p: &Perform, c: &InCloud, id: &str) -> Option<Outcome> {
-        let m = p.subject.machine.as_ref()?;
+        let m = p.subject.machine.as_ref().filter(|_| p.subject.object.kind == "AWS::EC2::VolumeAttachment")?;
         if m.released {
             return None;
         }
@@ -180,6 +219,9 @@ impl Aws {
             self.delete_database(p, c, target).await
         } else if r.get("delete").is_some() {
             if let Some(no) = self.may_still_write(p, c, target).await {
+                return no;
+            }
+            if let Some(no) = self.holds_disks(p, c, target).await {
                 return no;
             }
             let body = json!({"TypeName": p.subject.object.kind, "Identifier": target});

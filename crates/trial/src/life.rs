@@ -131,6 +131,8 @@ impl Machine {
             api: Arc::new(Api {
                 alerts: kermanich_control::alerts::Alerts::new(c.clone(), Arc::new(NoWayOut)),
                 signin: kermanich_control::signin::SignIn::new(c.clone(), Arc::new(NoWayOut)),
+                power: kermanich_control::power::Power::new(c.clone(), Arc::new(NoWayOut)),
+                upkeep: kermanich_control::upkeep::Upkeep::new(c.clone(), Arc::new(NoWayOut)),
                 c,
                 planner,
                 syncer,
@@ -253,6 +255,11 @@ impl Life {
 
 /// The bench sends no alert anywhere: a call or a mail is refused, so a test sees it fail and nothing leaves.
 struct NoWayOut;
+impl kermanich_control::upkeep::Crew for NoWayOut {
+    fn members(&self) -> Vec<kermanich_control::upkeep::Member> {
+        vec![]
+    }
+}
 impl kermanich_control::alerts::Outward for NoWayOut {
     fn call<'a>(
         &'a self,
@@ -271,6 +278,27 @@ impl kermanich_control::alerts::Outward for NoWayOut {
     }
     fn silent(&self) -> Vec<kermanich_control::alerts::Silent> {
         vec![]
+    }
+}
+impl kermanich_control::power::Outward for NoWayOut {
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: Vec<(&'static str, kermanich_proto::secrets::Hidden)>,
+        _: Vec<u8>,
+    ) -> kermanich_proto::BoxFuture<'a, Result<(u16, Vec<u8>), String>> {
+        Box::pin(async { Err("the bench has no controllers".to_owned()) })
+    }
+    fn certificate<'a>(&'a self, _: &'a str) -> kermanich_proto::BoxFuture<'a, Result<String, String>> {
+        Box::pin(async { Err("the bench has no controllers".to_owned()) })
+    }
+    fn members(&self) -> Vec<kermanich_control::power::Member> {
+        vec![]
+    }
+    fn boot(&self) -> String {
+        String::new()
     }
 }
 impl kermanich_control::signin::Outward for NoWayOut {
