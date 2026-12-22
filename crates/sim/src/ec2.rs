@@ -117,13 +117,17 @@ fn volume(w: &mut World, at: &str, m: &mut Map<String, Json>, now: u64, new: boo
             return bad(format!("{k} of a volume cannot be changed"));
         }
     }
-    if ["Size", "VolumeType", "Iops", "Throughput"].iter().all(|k| m.get(*k).unwrap_or(&Json::Null) == &old[*k]) {
+    if ["Size", "VolumeType", "Iops", "Throughput"]
+        .iter()
+        .all(|k| m.get(*k).unwrap_or(&Json::Null) == &old[*k])
+    {
         return Ok(());
     }
     if size < old["Size"].as_u64().unwrap_or_default() {
         return bad("New size cannot be smaller than existing size (InvalidParameterValue)");
     }
-    let mut all: Vec<u64> = old["_changes"].as_array().into_iter().flatten().filter_map(Json::as_u64).collect();
+    let mut all: Vec<u64> =
+        old["_changes"].as_array().into_iter().flatten().filter_map(Json::as_u64).collect();
     all.retain(|t| now < t + 24 * HOUR);
     if all.last().is_some_and(|t| now < t + optimizing(w)) {
         let id = text(m, "VolumeId");
@@ -159,7 +163,9 @@ fn attach(w: &mut World, at: &str, m: &mut Map<String, Json>) -> Result<(), Fail
         return fail(400, "NotFound", text);
     };
     if v["AvailabilityZone"] != i["AvailabilityZone"] {
-        return bad("The volume is not in the same availability zone as the instance (InvalidVolume.ZoneMismatch)");
+        return bad(
+            "The volume is not in the same availability zone as the instance (InvalidVolume.ZoneMismatch)",
+        );
     }
     if !["running", "stopped"].contains(&state(&i)) {
         return bad(format!("Instance '{machine}' is not 'running' (IncorrectState)"));
@@ -170,10 +176,14 @@ fn attach(w: &mut World, at: &str, m: &mut Map<String, Json>) -> Result<(), Fail
     if w.of(at, ATTACHMENT).any(|o| o.model["VolumeId"] == disk.as_str()) {
         return bad(format!("{disk} is already attached to an instance (VolumeInUse)"));
     }
-    let there: Vec<Json> =
-        w.of(at, ATTACHMENT).filter(|o| o.model["InstanceId"] == machine.as_str()).map(|o| o.model.clone()).collect();
+    let there: Vec<Json> = w
+        .of(at, ATTACHMENT)
+        .filter(|o| o.model["InstanceId"] == machine.as_str())
+        .map(|o| o.model.clone())
+        .collect();
     if there.iter().any(|a| a["Device"] == device.as_str()) {
-        let text = format!("Invalid value '{device}' for unixDevice. Attachment point {device} is already in use");
+        let text =
+            format!("Invalid value '{device}' for unixDevice. Attachment point {device} is already in use");
         return bad(format!("{text} (InvalidParameterValue)"));
     }
     if there.len() as u64 >= i["_disks"].as_u64().unwrap_or(DISKS) {
@@ -234,7 +244,10 @@ pub(crate) fn call(w: &mut World, c: &Call, log: &mut crate::Entry) -> Result<An
         fail(400, "InvalidInstanceID.NotFound", text)
     };
     let word = |m: &Json| {
-        Xml::new("x").with([Xml::leaf("code", m["State"]["Code"].as_str().unwrap_or("0")), Xml::leaf("name", state(m))])
+        Xml::new("x").with([
+            Xml::leaf("code", m["State"]["Code"].as_str().unwrap_or("0")),
+            Xml::leaf("name", state(m)),
+        ])
     };
     let named = |name: &str, x: Xml| Xml::new(name).with(x.children);
     let body = match action.as_str() {
@@ -243,12 +256,18 @@ pub(crate) fn call(w: &mut World, c: &Call, log: &mut crate::Entry) -> Result<An
             let zone = Xml::leaf("availabilityZone", m["AvailabilityZone"].as_str().unwrap_or_default());
             // Its own disk, then those attached to it.
             let disk = |device: &str, volume: &str| {
-                let ebs = Xml::new("ebs").with([Xml::leaf("volumeId", volume), Xml::leaf("status", "attached")]);
+                let ebs =
+                    Xml::new("ebs").with([Xml::leaf("volumeId", volume), Xml::leaf("status", "attached")]);
                 Xml::new("item").with([Xml::leaf("deviceName", device), ebs])
             };
             let mut disks = vec![disk(ROOT, &format!("vol-root-{id}"))];
             let there = w.of(&c.region, ATTACHMENT).filter(|o| o.model["InstanceId"] == id.as_str());
-            disks.extend(there.map(|o| disk(o.model["Device"].as_str().unwrap_or_default(), o.model["VolumeId"].as_str().unwrap_or_default())));
+            disks.extend(there.map(|o| {
+                disk(
+                    o.model["Device"].as_str().unwrap_or_default(),
+                    o.model["VolumeId"].as_str().unwrap_or_default(),
+                )
+            }));
             let item = Xml::new("item").with([
                 Xml::leaf("instanceId", &id),
                 named("instanceState", word(m)),
@@ -269,7 +288,11 @@ pub(crate) fn call(w: &mut World, c: &Call, log: &mut crate::Entry) -> Result<An
                     o.model["_until"] = json!(c.now + took);
                 }
                 "terminated" | "shutting-down" => {
-                    return fail(400, "IncorrectInstanceState", format!("The instance '{id}' is not in a state from which it can be stopped"));
+                    return fail(
+                        400,
+                        "IncorrectInstanceState",
+                        format!("The instance '{id}' is not in a state from which it can be stopped"),
+                    );
                 }
                 _ => {}
             }

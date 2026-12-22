@@ -142,6 +142,7 @@ impl Bench {
                 blocked: None,
                 over: vec![],
                 closed: None,
+                locked: None,
             });
             m.state = state;
             let mut row = v.row::<NodeRow>(node.as_str()).unwrap_or_else(|| {

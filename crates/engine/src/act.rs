@@ -62,7 +62,9 @@ impl Aws {
         match self.patient(|| self.get(c, &s.object.kind, identifier(h))).await {
             Ok(Some(mut values)) => {
                 let retiring = s.object.state == kermanich_model::State::Retiring;
-                if let (true, decide::INSTANCE, Value::Map(m)) = (retiring, s.object.kind.as_str(), &mut values) {
+                if let (true, decide::INSTANCE, Value::Map(m)) =
+                    (retiring, s.object.kind.as_str(), &mut values)
+                {
                     // Missing when it cannot be read: then the gate asks for a signature.
                     if let Ok(Some(n)) = self.extra_disks(c, identifier(h)).await {
                         m.insert(decide::ATTACHED_DISKS.into(), Value::from(n as i64));
@@ -118,19 +120,23 @@ impl Aws {
             return None;
         }
         let f = |text: String| {
-            let f = Fault::new("NeedsSignature", text).fix("sign the delete of the machine, or detach the disk first");
+            let f = Fault::new("NeedsSignature", text)
+                .fix("sign the delete of the machine, or detach the disk first");
             Some(Outcome::Refused { fault: f, permanent: false })
         };
         match self.extra_disks(c, id).await {
             Ok(Some(0)) => None,
-            Ok(Some(n)) => f(format!("{n} disks are attached to {id}, so it is not deleted without a signature")),
+            Ok(Some(n)) => {
+                f(format!("{n} disks are attached to {id}, so it is not deleted without a signature"))
+            }
             Ok(None) => f(format!("AWS does not show {id}, so its disks cannot be counted")),
             Err(e) => Some(self.failed_read(&e)),
         }
     }
     /// The last look before a disk leaves its machine: is the proof still good? `None`: it is.
     async fn may_still_write(&self, p: &Perform, c: &InCloud, id: &str) -> Option<Outcome> {
-        let m = p.subject.machine.as_ref().filter(|_| p.subject.object.kind == "AWS::EC2::VolumeAttachment")?;
+        let m =
+            p.subject.machine.as_ref().filter(|_| p.subject.object.kind == "AWS::EC2::VolumeAttachment")?;
         if m.released {
             return None;
         }
@@ -155,7 +161,8 @@ impl Aws {
         if let Some(why) = self.client.locked_for(&p.subject.object.kind) {
             return not_sent(&CallError::NotSent(why));
         }
-        let going = |s: &str| Outcome::Working { why: format!("the machine {instance} is {s}"), after_seconds: 10 };
+        let going =
+            |s: &str| Outcome::Working { why: format!("the machine {instance} is {s}"), after_seconds: 10 };
         match self.machine_state(c, instance).await {
             Ok(s) if s == "stopped" || s == "terminated" => {
                 Outcome::Done { handle: p.call.target.clone(), reading: None }
@@ -449,16 +456,21 @@ impl Aws {
             // ModifyVolume: four changes in 24 hours, one after the other.
             _ if text.contains("ModificationRateExceeded") || text.contains("maximum modification rate") => {
                 let why = "AWS allows four changes of one disk in 24 hours, and this one has had them";
-                let f = Fault::new("ChangeLimit", why)
-                    .fix("nothing to do: it is tried again until AWS allows it. The disk works as it is meanwhile");
+                let f = Fault::new("ChangeLimit", why).fix(
+                    "nothing to do: it is tried again until AWS allows it. The disk works as it is meanwhile",
+                );
                 Outcome::Refused { fault: f, permanent: false }
             }
             _ if text.contains("IncorrectModificationState") || text.contains("currently being modified") => {
-                let why = "AWS is still busy with the last change of this disk, and allows one at a time".into();
+                let why =
+                    "AWS is still busy with the last change of this disk, and allows one at a time".into();
                 Outcome::Working { why, after_seconds: 60 }
             }
             // The disk is still attached elsewhere, still being made, or still mounted.
-            _ if text.contains("VolumeInUse") || text.contains("IncorrectState") || action == "DeleteResource" && code == "NotStabilized" => {
+            _ if text.contains("VolumeInUse")
+                || text.contains("IncorrectState")
+                || action == "DeleteResource" && code == "NotStabilized" =>
+            {
                 refuse(false)
             }
             // Somebody still uses it. That ends when they are gone.

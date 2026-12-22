@@ -55,8 +55,10 @@ async fn a_disk_that_comes_late_stops_an_unsigned_delete() {
     let make = |m| w.account.make(REGION, INSTANCE, m).unwrap();
     let with_disk = make(json!({"SubnetId": subnets[0]}));
     let without = make(json!({"SubnetId": subnets[0]}));
-    let zone = w.of(INSTANCE).into_iter().find(|i| i.id == with_disk).unwrap().model["AvailabilityZone"].clone();
-    let disk = w.account.make(REGION, "AWS::EC2::Volume", json!({"AvailabilityZone": zone, "Size": 1})).unwrap();
+    let zone =
+        w.of(INSTANCE).into_iter().find(|i| i.id == with_disk).unwrap().model["AvailabilityZone"].clone();
+    let disk =
+        w.account.make(REGION, "AWS::EC2::Volume", json!({"AvailabilityZone": zone, "Size": 1})).unwrap();
     let a = json!({"VolumeId": disk, "InstanceId": with_disk, "Device": "/dev/xvdf"});
     w.account.make(REGION, "AWS::EC2::VolumeAttachment", a).unwrap();
 

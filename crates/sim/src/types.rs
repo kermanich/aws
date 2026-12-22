@@ -475,7 +475,9 @@ impl World {
                 let old = old.and_then(|id| self.real(at, kind, &id)).map(|o| o.model.clone());
                 elb::fill(self, at, kind, m, old.as_ref())?;
             }
-            ec2::INSTANCE | ec2::VOLUME | ec2::ATTACHMENT | ec2::TEMPLATE => ec2::fill(self, at, kind, m, now, new)?,
+            ec2::INSTANCE | ec2::VOLUME | ec2::ATTACHMENT | ec2::TEMPLATE => {
+                ec2::fill(self, at, kind, m, now, new)?
+            }
             QUEUE => {
                 if new {
                     let fifo = m.get("FifoQueue") == Some(&json!(true));

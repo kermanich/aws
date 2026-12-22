@@ -259,6 +259,9 @@ impl kermanich_control::upkeep::Crew for NoWayOut {
     fn members(&self) -> Vec<kermanich_control::upkeep::Member> {
         vec![]
     }
+    fn hand_over(&self) -> kermanich_proto::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 impl kermanich_control::alerts::Outward for NoWayOut {
     fn call<'a>(

@@ -72,7 +72,9 @@ impl Fleet {
             } else {
                 let there = |d: &String| b.sim.disk_at(REGION, d).as_ref() == Some(&self.instances[&n]);
                 let ready = c.volumes.iter().filter_map(|i| v.row::<VolumeRow>(i.as_str())).all(|r| {
-                    matches!(order(&v, &r), Some(VolumeWant::Attached { .. })) && r.node == c.node && ready(&r)
+                    matches!(order(&v, &r), Some(VolumeWant::Attached { .. }))
+                        && r.node == c.node
+                        && ready(&r)
                 });
                 if ready && disks.iter().all(there) {
                     self.mounted.extend(disks.iter().map(|d| (d.clone(), n)));
@@ -140,7 +142,8 @@ impl Fleet {
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        let ops: Vec<String> = asked(b).into_iter().map(|o| format!("{} {}: {:?}", o.label, o.step, o.loses)).collect();
+        let ops: Vec<String> =
+            asked(b).into_iter().map(|o| format!("{} {}: {:?}", o.label, o.step, o.loses)).collect();
         panic!("{what}: not after {limit} minutes\n{}\nasked: {ops:#?}\n{:#?}", b.state(), rows(b));
     }
     async fn pass(&mut self, b: &Bench, m: u64) {
@@ -222,7 +225,12 @@ async fn it_follows_its_program_when_a_machine_is_emptied() {
     let b = Bench::new(Settings { read_lag: 20_000, lose_answer: 0.02, ..Settings::default() });
     let mut f = Fleet::new(&b, &["a", "a", "b"]).await;
     let p = b.plan(&both()).await.unwrap();
-    assert_eq!(p.lines.iter().filter(|l| l.object.starts_with("AWS::EC2::Volume")).count(), 2, "{:?}", p.lines);
+    assert_eq!(
+        p.lines.iter().filter(|l| l.object.starts_with("AWS::EC2::Volume")).count(),
+        2,
+        "{:?}",
+        p.lines
+    );
     b.apply(&both()).await;
     f.until(&b, "the program runs", 20, |b, _| runs_on(b).is_some()).await;
     let real = b.real(DISK).pop().unwrap();
@@ -266,7 +274,10 @@ async fn it_leaves_a_silent_machine_only_with_proof() {
     f.confirm_dead(&b, from).await;
     f.until(&b, "somebody is asked", 20, |b, _| asked(b).iter().any(|o| o.step == "stop-machine")).await;
     let ask = asked(&b).pop().unwrap();
-    assert!(ask.loses[0].contains(&f.instances[&from]) && ask.loses[0].contains(&format!("m{from}")), "{ask:?}");
+    assert!(
+        ask.loses[0].contains(&f.instances[&from]) && ask.loses[0].contains(&format!("m{from}")),
+        "{ask:?}"
+    );
     f.pass(&b, 60).await;
     assert_eq!(b.sim.disk_at(REGION, &disk(&real).unwrap()), Some(f.instances[&from].clone()));
     assert_eq!(calls(&b, "StopInstances"), 0, "nobody has signed");
@@ -378,7 +389,8 @@ async fn a_delete_needs_two_signatures_and_can_be_taken_back() {
     assert_eq!(end.len(), 1, "{}", b.state());
     f.written.clear();
     b.life.permit(&end[0].label).await.unwrap();
-    f.until(&b, "everything is gone", 60, |b, _| b.real(DISK).is_empty() && b.life.of(&b.id).is_empty()).await;
+    f.until(&b, "everything is gone", 60, |b, _| b.real(DISK).is_empty() && b.life.of(&b.id).is_empty())
+        .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -440,7 +452,12 @@ async fn without_labels_nothing_is_made() {
 /// and the core restarts. The rules are checked in every look of `Fleet::tick`.
 #[tokio::test(start_paused = true)]
 async fn whatever_happens_only_one_machine_writes() {
-    let mut b = Bench::new(Settings { read_lag: 30_000, lose_answer: 0.05, server_error: 0.02, ..Settings::default() });
+    let mut b = Bench::new(Settings {
+        read_lag: 30_000,
+        lose_answer: 0.05,
+        server_error: 0.02,
+        ..Settings::default()
+    });
     let mut f = Fleet::new(&b, &["a", "a", "a"]).await;
     let mut rng = fastrand::Rng::with_seed(bench::seed());
     b.apply(&both()).await;

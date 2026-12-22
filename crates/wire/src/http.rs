@@ -146,6 +146,18 @@ impl Transport for Http {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A fresh key for each connection and a cipher that proves that nothing was changed: ECDHE with AES-GCM or
+    /// ChaCha20-Poly1305 for TLS 1.2, and the ones of TLS 1.3, which has no others.
+    #[test]
+    fn only_sound_ciphers_are_offered() {
+        const SOUND: [u16; 9] = [0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9, 0x1301, 0x1302, 0x1303];
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        assert!(!provider.cipher_suites.is_empty());
+        for s in &provider.cipher_suites {
+            assert!(SOUND.contains(&u16::from(s.suite())), "{:?}", s.suite());
+        }
+    }
     #[test]
     fn only_this_machine_is_a_simulation() {
         for ok in ["http://127.0.0.1:7700", "http://127.0.0.1:7700/", "http://[::1]:80"] {

@@ -97,7 +97,13 @@ impl Fleet {
 }
 fn asked(b: &Bench) -> Vec<String> {
     let open = |o: &OpRow| matches!(o.kind, OpKind::Permit { at: None });
-    b.life.view().rows::<OpRow>("").into_iter().filter(open).map(|o| format!("{} {}", o.label, o.step)).collect()
+    b.life
+        .view()
+        .rows::<OpRow>("")
+        .into_iter()
+        .filter(open)
+        .map(|o| format!("{} {}", o.label, o.step))
+        .collect()
 }
 fn asks_for_the_third(b: &Bench) -> bool {
     asked(b).iter().any(|a| a.starts_with(THIRD))
