@@ -4,13 +4,15 @@
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); d=$1; region=eu-central-1; account=123456789012
 core=$here/../core/target/debug; bin=$here/target/debug
-test ! -e "$d"; mkdir -p "$d/etc" "$d/run" "$d/data"
+test ! -e "$d"; mkdir -p "$d/etc" "$d/run" "$d/data" "$d/lib"
+# The core begins a new store only where `kermanich setup` allows it.
+touch "$d/data/new-store"
 pids=""
 stop() { for p in $pids; do kill "$p" 2>/dev/null || true; done; }
 trap stop EXIT
 start() { name=$1; shift; "$@" >"$d/$name.log" 2>&1 & pids="$pids $!"; last=$!; }
 wait_for() { i=0; while ! eval "$1"; do i=$((i+1)); test $i -lt "${2:-60}" || { echo "FAILED: $1"; tail -5 "$d"/*.log; exit 1; }; sleep 1; done; }
-export KERMANICH_RUN=$d/run KERMANICH_ETC=$d/etc KERMANICH_DATA=$d/data KERMANICH_TYPES=$d/etc/types.yaml
+export KERMANICH_RUN=$d/run KERMANICH_ETC=$d/etc KERMANICH_DATA=$d/data KERMANICH_PROGRAMS=$d/lib
 export KERMANICH_CALLERS=$(id -u) NO_COLOR=1
 k=$core/kermanich
 
@@ -18,8 +20,8 @@ start sim "$bin/kermanich-aws-sim" --listen 127.0.0.1:0 --roles --seed 7 --speed
 wait_for 'grep -q http "$d/sim.log"'
 export KERMANICH_AWS_SIMULATION=$(sed -n 's/^\(http[^ ]*\).*/\1/p' "$d/sim.log")
 echo "installation: smoke" > "$d/etc/installation.yaml"
-hash=$("$bin/kermanich-aws-types" build --schemas "$here/schemas/CloudformationSchema.zip" --data "$here/data-types.yaml" --to "$d/etc/aws.types" | grep -o 'sha256:[0-9a-f]*\|[0-9a-f]\{64\}' | head -1)
-printf 'packages:\n  - file: aws.types\n    hash: "%s"\n' "$hash" > "$d/etc/types.yaml"
+hash=$("$bin/kermanich-aws-types" build --schemas "$here/schemas/CloudformationSchema.zip" --data "$here/data-types.yaml" --to "$d/lib/aws.types" | grep -o 'sha256:[0-9a-f]*\|[0-9a-f]\{64\}' | head -1)
+printf 'packages:\n  - file: aws.types\n    hash: "%s"\n' "$hash" > "$d/lib/types.yaml"
 echo "AKIABROKER broker" > "$d/etc/key"; echo "AKIAHAND hand" > "$d/etc/hand"
 printf 'aws:\n  "%s": {reader: kermanich-reader, writer: kermanich-writer, key: %s}\n' $account "$d/etc/key" > "$d/etc/accounts.yaml"
 start core "$core/kermanich-core"; corepid=$last
@@ -75,5 +77,5 @@ sed -i.old '/---/,$d' "$d/repo/targets/shop/all.yaml"; rm "$d/repo/targets/shop/
 "$k" apply "$d/repo/targets/shop" || test $? = 3
 "$k" status || true
 echo "== the emptying program does not touch what has no mark of a test run"
-"$bin/kermanich-aws-empty" --account $account --region $region --run trial-1 --key "$d/etc/hand" --types "$d/etc/types.yaml" --simulation "$KERMANICH_AWS_SIMULATION"
+"$bin/kermanich-aws-empty" --account $account --region $region --run trial-1 --key "$d/etc/hand" --types "$d/lib/types.yaml" --simulation "$KERMANICH_AWS_SIMULATION"
 echo "SMOKE OK"

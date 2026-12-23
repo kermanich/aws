@@ -11,6 +11,7 @@ kermanich-model.workspace = true
 kermanich-proto.workspace = true
 kermanich-types.workspace = true
 kermanich-aws-wire.workspace = true
+kermanich-aws-access.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -18,11 +19,13 @@ tokio.workspace = true
 clap.workspace = true
 jiff.workspace = true
 [dev-dependencies]
+kermanich-file.workspace = true
 kermanich-aws-broker.workspace = true
 kermanich-conform.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 kermanich-aws-sim.workspace = true
 kermanich-aws-types.workspace = true
 fastrand.workspace = true
+rcgen = { workspace = true, features = ["x509-parser"] }
 [lints]
 workspace = true

@@ -7,14 +7,17 @@ pub mod compare;
 pub mod decide;
 pub mod depth;
 pub mod look;
+pub mod price;
+mod vouch;
 
 use client::{Budget, Client, Clock};
 use kermanich_aws_wire::Transport;
 use kermanich_model::{Object, PlanLine};
 use kermanich_proto::{
     BoxFuture, Fault,
-    cloud::{AdoptRequest, AdoptResult, Inventory, Look, MissingRight},
+    cloud::{AdoptRequest, AdoptResult, Bill, Inventory, Look, MissingRight, Price, Quote},
     engine::{Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Subject, TypeInfo},
+    proof::{Vouch, Vouched},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -81,7 +84,7 @@ impl Engine for Aws {
             .collect();
         Manifest {
             name: "aws".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: kermanich_proto::version::NAME.into(),
             types,
             child_kinds: vec![],
             needs_network: true,
@@ -121,5 +124,14 @@ impl Engine for Aws {
     }
     fn rights<'a>(&'a self, l: &'a Look) -> BoxFuture<'a, Result<Vec<MissingRight>, Fault>> {
         Box::pin(Aws::rights(self, l))
+    }
+    fn prices<'a>(&'a self, q: &'a Quote) -> BoxFuture<'a, Result<Vec<Price>, Fault>> {
+        Box::pin(Aws::prices(self, q))
+    }
+    fn vouch<'a>(&'a self, v: &'a Vouch) -> BoxFuture<'a, Vouched> {
+        Box::pin(Aws::vouch(self, v))
+    }
+    fn bill<'a>(&'a self, l: &'a Look, days: u32) -> BoxFuture<'a, Result<Bill, Fault>> {
+        Box::pin(Aws::bill(self, l, days))
     }
 }

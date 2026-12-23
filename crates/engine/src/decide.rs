@@ -462,6 +462,9 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
                 for c in &send {
                     m.applied.insert(c.name.clone(), String::new());
                 }
+                if send.iter().any(|c| c.name == "LaunchTemplateData") {
+                    m.before = real.get(NEWEST).cloned();
+                }
                 let request = Value::map([("patch", Value::List(patch))]);
                 let loss = loss.or(whole).or(dropped).unwrap_or(Loss::Nothing);
                 n.drift = others.iter().map(|x| drift(x, correctable(d, &o.kind, x))).collect();
@@ -477,6 +480,14 @@ fn decide(s: &Subject, m: &mut Memory, n: &mut Next) -> Result<Step, Fault> {
             }
         }
     }
+
+    // EC2 shows a new version some seconds late, and machines are made with the number that stands in the status.
+    // Not for ever: the same data can be no new version.
+    let last = s.done.iter().map(|x| x.at).max().unwrap_or(0);
+    if m.before.is_some() && m.before.as_ref() == real.get(NEWEST) && s.now < last + 120_000 {
+        return Ok(wait(5, "AWS has accepted the change, and does not show the new version yet"));
+    }
+    m.before = None;
 
     // Everything that was ordered has happened. What still looks different is AWS's way to write it.
     for x in mine.iter().copied().chain(others.iter().copied().filter(|x| !x.certain)) {
@@ -501,6 +512,8 @@ fn remember(d: &Definition, m: &mut Memory, x: &Diff) {
         m.pairs.insert(x.path.clone(), (digest(f.compare, &x.wanted), digest(f.compare, &x.found)));
     }
 }
+/// Of a launch template.
+const NEWEST: &str = "LatestVersionNumber";
 /// Digests of all properties that somebody wrote.
 fn applied(d: &Definition, want: &Value) -> std::collections::BTreeMap<String, String> {
     let all = want.as_map().into_iter().flatten().filter(|(_, v)| **v != Value::Null);

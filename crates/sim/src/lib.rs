@@ -3,6 +3,8 @@
 //! It follows AWS's public documentation, API models and type schemas, and not what our engine
 //! expects. `SOURCES.md` names the source of each behaviour, and says where there was none and we
 //! had to choose. Nothing here uses the type package or the engine.
+mod anywhere;
+mod asks;
 mod control;
 mod ec2;
 mod elb;
@@ -10,9 +12,12 @@ pub mod http;
 mod iam;
 mod kms;
 mod patch;
+mod policy;
+mod price;
 mod rds;
 mod s3;
 mod schema;
+mod stack;
 mod tags;
 mod types;
 
@@ -55,6 +60,8 @@ pub struct Settings {
     pub databases: usize,
     /// Refuse signatures that are more than 15 minutes off. Not possible with a fast clock.
     pub check_time: bool,
+    /// Role of the machine that asks the metadata service.
+    pub machine_role: Option<String>,
     /// So many of the last calls are remembered.
     pub log: usize,
 }
@@ -73,6 +80,7 @@ impl Default for Settings {
             server_error: 0.0,
             partial: 0.0,
             databases: 40,
+            machine_role: None,
             check_time: false,
             log: 1_000_000,
         }
@@ -140,6 +148,7 @@ pub(crate) struct World {
     rows: BTreeMap<String, Json>,
     queue_gone: HashMap<(String, String), u64>,
     buckets_tokens: HashMap<(String, String), (f64, u64)>,
+    stacks: BTreeMap<String, stack::Stack>,
     pub log: VecDeque<Entry>,
 }
 
@@ -217,6 +226,7 @@ impl Aws {
             rows: BTreeMap::new(),
             queue_gone: HashMap::new(),
             buckets_tokens: HashMap::new(),
+            stacks: BTreeMap::new(),
             log: VecDeque::new(),
         };
         Aws { world: Arc::new(Mutex::new(world)), clock: Arc::new(clock) }
@@ -250,6 +260,13 @@ impl Aws {
             self.make("global", types::ROLE, m)?;
         }
         Ok(())
+    }
+    /// The keys of its role that this instance gets from its metadata service: ID, secret and session token.
+    pub fn login_of(&self, instance: &str, role: &str) -> (String, String, String) {
+        self.with(|w, now| {
+            let l = iam::lent(w, now, role, instance, 6 * 3600);
+            (l.id, l.secret, l.session)
+        })
     }
     pub fn settings(&self, f: impl FnOnce(&mut Settings)) {
         self.with(|w, _| f(&mut w.set));
@@ -370,6 +387,12 @@ impl World {
         now: u64,
         log: &mut Entry,
     ) -> Result<Answer, Fail> {
+        if r.path.starts_with("/latest/") {
+            return anywhere::metadata(self, r, now);
+        }
+        if r.header("authorization").is_some_and(|a| a.starts_with("AWS4-X509-")) {
+            return anywhere::session(self, r, now, log);
+        }
         let text = String::from_utf8_lossy(&r.body).into_owned();
         let is_form =
             r.header("content-type").is_some_and(|c| c.starts_with("application/x-www-form-urlencoded"));
@@ -429,7 +452,7 @@ impl World {
         if self.slower(&claim.service, &claim.region, now) {
             let (status, code) = match claim.service.as_str() {
                 "s3" => (503, "SlowDown"),
-                "cloudcontrolapi" | "kms" | "tagging" => (400, "ThrottlingException"),
+                "cloudcontrolapi" | "kms" | "tagging" | "pricing" | "ce" => (400, "ThrottlingException"),
                 "ec2" => (503, "RequestLimitExceeded"),
                 _ => (400, "Throttling"),
             };
@@ -455,6 +478,8 @@ impl World {
             "rds" => rds::call(self, &c),
             "kms" => kms::call(self, &c, &log.action.clone()),
             "tagging" => tags::call(self, &c, &log.action.clone()),
+            "pricing" => price::list(self, &c, &log.action.clone()),
+            "ce" => price::costs(self, &c, &log.action.clone()),
             "lambda" => rds::invoke(self, &c),
             "secretsmanager" => rds::secret(self, &c),
             "s3" => {

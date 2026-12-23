@@ -278,7 +278,12 @@ impl Trial {
         };
         let place = self.machine.place.clone();
         let r = match life
-            .ask(Request::Cloud(CloudRequest::Import { place, folder: "targets/old".into(), kinds: vec![] }))
+            .ask(Request::Cloud(CloudRequest::Import {
+                place,
+                folder: "targets/old".into(),
+                kinds: vec![],
+                only: vec![],
+            }))
             .await?
         {
             Reply::Cloud(CloudReply::Import(r)) => *r,

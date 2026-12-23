@@ -45,6 +45,9 @@ pub struct Memory {
     pub new: Option<BTreeMap<String, String>>,
     /// A change that was sent, by its step, and when it was first seen as done.
     pub since: Option<(String, u64)>,
+    /// The newest version of a launch template before the change that was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Value>,
 }
 impl Memory {
     pub fn of(v: &Value) -> Memory {

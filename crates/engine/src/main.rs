@@ -15,6 +15,26 @@ use std::{
 use tokio::net::UnixListener;
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        None => {}
+        // For `kermanich cloud connect`. It asks nobody and needs no rights.
+        Some("access") if args.len() == 0 => {
+            return match access() {
+                Ok(text) => println!("{text}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
+        }
+        Some(_) => {
+            eprintln!(
+                "kermanich-engine-aws takes no options. `access` reads what is wanted as JSON and prints the file with the rights"
+            );
+            std::process::exit(1);
+        }
+    }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
     let end = rt.map_err(|e| e.to_string()).and_then(|rt| rt.block_on(run()));
     if let Err(e) = end {
@@ -23,13 +43,52 @@ fn main() {
     }
 }
 
+fn env(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+fn install_types() -> Result<(), String> {
+    match env("KERMANICH_TYPES") {
+        Some(list) => kermanich_types::install_from(Path::new(&list))?,
+        None => {
+            let programs = env("KERMANICH_PROGRAMS").unwrap_or("/usr/local/lib/kermanich".into());
+            let etc = env("KERMANICH_ETC").unwrap_or("/etc/kermanich".into());
+            kermanich_types::install_here(Path::new(&etc), Path::new(&programs))?
+        }
+    };
+    Ok(())
+}
+fn access() -> Result<String, String> {
+    use kermanich_aws_access::{Names, OWN, Options, template};
+    install_types()?;
+    let mut o: Options = serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
+    o.kinds.extend(OWN.iter().map(|k| (*k).to_owned()));
+    o.kinds.sort();
+    o.kinds.dedup();
+    let (file, mut notes) = template(&o)?;
+    let n = Names::new(&o.account, &o.installation);
+    // CloudFormation takes a file of 51,200 bytes directly, and a larger one only from a bucket.
+    let most = 51_200;
+    let mut text = format!("{file:#}\n");
+    if text.len() > most {
+        text = file.to_string();
+    }
+    if text.len() > most {
+        notes.push(
+            "the file is large: `aws cloudformation deploy` needs `--s3-bucket <a bucket of yours>` too"
+                .into(),
+        );
+    }
+    Ok(serde_json::json!({
+        "file": text, "notes": notes, "stack": n.stack(), "stem": n.stem(),
+        "reader": n.reader(), "writer": n.writer(),
+    })
+    .to_string())
+}
+
 async fn run() -> Result<(), String> {
-    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let run = PathBuf::from(env("KERMANICH_RUN").unwrap_or("/run/kermanich".into()));
-    let types = PathBuf::from(env("KERMANICH_TYPES").unwrap_or("/etc/kermanich/types.yaml".into()));
-    kermanich_types::install_from(&types).map_err(|e| format!("{}: {e}", types.display()))?;
-    let package = kermanich_types::package("aws")
-        .ok_or_else(|| format!("{} names no package of `aws`", types.display()))?;
+    install_types()?;
+    let package = kermanich_types::package("aws").ok_or("there is no package with the types of AWS")?;
     let most = env("KERMANICH_AWS_MOST")
         .map_or(Ok(4), |m| m.parse())
         .map_err(|_| "KERMANICH_AWS_MOST is no number")?;

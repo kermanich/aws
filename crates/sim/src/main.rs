@@ -24,6 +24,9 @@ struct Args {
     /// (AKIABROKER, secret broker) and the user `hand` who may do everything (AKIAHAND, secret hand)
     #[arg(long)]
     roles: bool,
+    /// The metadata service answers as on a machine with this role
+    #[arg(long)]
+    machine_role: Option<String>,
     #[arg(long, default_value_t = 20.0)]
     rate: f64,
     #[arg(long, default_value_t = 0.0)]
@@ -45,6 +48,7 @@ async fn main() -> std::io::Result<()> {
         lose_answer: a.lose_answer,
         server_error: a.server_error,
         check_time: speed == 1.0,
+        machine_role: a.machine_role,
         ..Settings::default()
     };
     let aws = Aws::new(set, move || (wall + start.elapsed().mul_f64(speed)).as_millis() as u64);

@@ -5,7 +5,7 @@ use kermanich_aws_wire::{Transport, http::Http};
 use kermanich_engine_aws::Aws;
 use kermanich_proto::cloud::{Credential, InCloud, Place, Urgency};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -35,9 +35,9 @@ struct Args {
     /// Address of a simulated AWS on this machine
     #[arg(long)]
     simulation: Option<String>,
-    /// Types package list, as for the engine
-    #[arg(long, default_value = "/etc/kermanich/types.yaml")]
-    types: PathBuf,
+    /// Types package list, as for the engine. Without it: the one of this machine, or `aws.types` beside this program
+    #[arg(long)]
+    types: Option<PathBuf>,
     #[arg(long, default_value_t = 60)]
     minutes: u64,
 }
@@ -65,7 +65,16 @@ async fn run(a: Args) -> Result<bool, String> {
         (None, Some(h)) => Runs::Before((now() / 1000).saturating_sub(h.saturating_mul(3600))),
         _ => return Err("name a run or an age".into()),
     };
-    kermanich_types::install_from(&a.types).map_err(|e| format!("{}: {e}", a.types.display()))?;
+    let here = std::env::current_exe().map_err(|e| e.to_string())?;
+    let types = match &a.types {
+        Some(t) => kermanich_types::install_from(t),
+        None => kermanich_types::install_here(Path::new("/etc/kermanich"), here.parent().unwrap_or(&here)),
+    };
+    if types?.is_empty() {
+        return Err(
+            "no types of AWS are installed: put aws.types beside this program, or name `--types`".into()
+        );
+    }
     let transport: Arc<dyn Transport> = match &a.simulation {
         Some(url) => Arc::new(Http::simulation(url)?),
         None => Arc::new(Http::real()?),

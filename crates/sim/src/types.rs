@@ -1,6 +1,8 @@
 //! What the services do with a model: values they choose, values they rewrite, names that are taken,
 //! things that depend on each other. Ten types in depth, all others from their schema alone.
-use crate::{Fail, Gone, Object, SECOND, World, ec2, elb, fail, iam, kms, rds, s3, schema, schemas};
+use crate::{
+    Fail, Gone, Object, SECOND, World, anywhere, ec2, elb, fail, iam, kms, rds, s3, schema, schemas,
+};
 use fastrand::Rng;
 use serde_json::{Map, Value as Json, json};
 
@@ -321,6 +323,10 @@ impl World {
                 or(m, "EnableDnsSupport", json!(true));
                 or(m, "EnableDnsHostnames", json!(false));
             }
+            "AWS::EC2::VPCGatewayAttachment" => {
+                let kind = if get(m, "InternetGatewayId").is_empty() { "VGW" } else { "IGW" };
+                m.insert("AttachmentType".into(), json!(kind));
+            }
             SUBNET => {
                 let vpc = get(m, "VpcId");
                 let Some(v) = self.real(at, VPC, &vpc) else {
@@ -421,7 +427,44 @@ impl World {
                     rules.dedup();
                 }
             }
+            "AWS::IAM::ManagedPolicy" | "AWS::IAM::InstanceProfile" => {
+                let (what, name, own) = match kind {
+                    "AWS::IAM::ManagedPolicy" => ("policy", "ManagedPolicyName", "PolicyArn"),
+                    _ => ("instance-profile", "InstanceProfileName", "Arn"),
+                };
+                let made = json!(format!("cloudcontrol-{}", word(&mut self.rng, 12)));
+                or(m, name, made);
+                or(m, "Path", json!("/"));
+                let arn = format!("arn:aws:iam::{account}:{what}{}{}", get(m, "Path"), get(m, name));
+                m.insert(own.into(), json!(arn));
+                if what == "policy" {
+                    let d = iam::document(&m["PolicyDocument"]);
+                    // IAM quotas: 6144 characters, and spaces do not count.
+                    if d.to_string().len() > 6144 {
+                        return fail(400, "LimitExceeded", "Cannot exceed quota for PolicySize: 6144");
+                    }
+                    m.insert("PolicyDocument".into(), d);
+                }
+            }
+            anywhere::ANCHOR | anywhere::PROFILE => {
+                let (what, id, own) = match kind {
+                    anywhere::ANCHOR => ("trust-anchor", "TrustAnchorId", "TrustAnchorArn"),
+                    _ => ("profile", "ProfileId", "ProfileArn"),
+                };
+                if new {
+                    let u = json!(uuid(&mut self.rng));
+                    m.insert(id.into(), u);
+                }
+                let arn = |w: &str| json!(format!("arn:aws:rolesanywhere:{caller}:{account}:{w}"));
+                m.insert(own.into(), arn(&format!("{what}/{}", get(m, id))));
+                if m.contains_key("AliasName") {
+                    m.insert("AliasArn".into(), arn(&format!("alias/{what}/{}", get(m, "AliasName"))));
+                }
+            }
             ROLE => {
+                if m.get("ManagedPolicyArns").and_then(Json::as_array).is_some_and(|a| a.len() > 10) {
+                    return fail(400, "LimitExceeded", "Cannot exceed quota for PoliciesPerRole: 10");
+                }
                 if new {
                     let name = json!(format!("cloudcontrol-{}", word(&mut self.rng, 12)));
                     or(m, "RoleName", name);

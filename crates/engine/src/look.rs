@@ -8,6 +8,7 @@ use crate::{
     decide::{definition, handle, owner},
     depth,
 };
+use kermanich_aws_access as access;
 use kermanich_aws_wire::CallError;
 use kermanich_model::{Compare, Definition, Field, Type, Value, cloud::same, value::Map};
 use kermanich_proto::{
@@ -16,41 +17,8 @@ use kermanich_proto::{
     engine::Found,
 };
 use serde_json::json;
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
-/// Rights that are needed for every type.
-const READER: &[&str] = &[
-    "cloudformation:GetResource",
-    "cloudformation:ListResources",
-    "cloudformation:GetResourceRequestStatus",
-    "iam:SimulatePrincipalPolicy",
-    "rds:DescribeDBInstances",
-    "rds:DescribeDBSnapshots",
-    "tag:GetResources",
-];
-const WRITER: &[&str] =
-    &["cloudformation:CreateResource", "cloudformation:UpdateResource", "cloudformation:DeleteResource"];
-/// Rights for what Cloud Control does not offer.
-fn own_calls(kind: &str) -> &'static [&'static str] {
-    match kind {
-        depth::DATABASE => {
-            &["rds:DeleteDBInstance", "rds:CreateDBSnapshot", "rds:AddTagsToResource", "rds:RebootDBInstance"]
-        }
-        depth::BUCKET => &[
-            "s3:ListBucketVersions",
-            "s3:DeleteObjectVersion",
-            "s3:DeleteObject",
-            "s3:ListBucketMultipartUploads",
-            "s3:AbortMultipartUpload",
-        ],
-        // For a disk that follows its copy away from a machine that nobody reaches.
-        depth::ATTACHMENT => &["ec2:DescribeInstances", "ec2:StopInstances"],
-        depth::KEY => {
-            &["kms:RotateKeyOnDemand", "kms:ScheduleKeyDeletion", "kms:CancelKeyDeletion", "kms:EnableKey"]
-        }
-        _ => &[],
-    }
-}
 /// The end of a full name and an identifier mean the same thing.
 pub fn same_thing(arn: &str, id: &str) -> bool {
     if arn == id {
@@ -133,9 +101,12 @@ impl Aws {
     }
 
     /// Everything with the mark of this installation. IAM roles are missing in AWS's list of tagged
-    /// things, and so are keys that wait for their deletion.
+    /// things, and so are keys that wait for their deletion. Without what the person's stack has made: our own roles,
+    /// and the trust in our certificates, which the writer may never make.
     pub async fn marked(&self, l: &Look) -> Result<Vec<Found>, Fault> {
         let c = &l.cloud;
+        let names = access::Names::new(&c.place.account, &l.installation);
+        let own = [names.reader(), names.writer(), names.member()];
         let mut out = Vec::new();
         let mut regions = vec![c.clone()];
         if c.place.region != "us-east-1" {
@@ -159,6 +130,9 @@ impl Aws {
                     if i == 1 && !global {
                         continue; // Another region of the same installation is another target.
                     }
+                    if arn.starts_with("arn:aws:rolesanywhere:") {
+                        continue;
+                    }
                     let t = tags(&Value::from_json(&x["Tags"]));
                     let of =
                         |k: &str| t.get(&format!("{MARK}{k}")).and_then(Value::as_text).map(str::to_owned);
@@ -177,6 +151,9 @@ impl Aws {
         }
         let (_, role) = definition(depth::ROLE)?;
         for id in self.patient(|| self.ids(c, depth::ROLE)).await.map_err(|e| fault(&e))? {
+            if own.contains(&id) {
+                continue;
+            }
             if let Some(v) = self.patient(|| self.get(c, depth::ROLE, &id)).await.map_err(|e| fault(&e))? {
                 let f = self.found(c, role, &id, &v);
                 if f.installation.as_deref() == Some(l.installation.as_str()) {
@@ -273,51 +250,48 @@ impl Aws {
             return Err(Fault::new("NoRole", format!("{arn} is no role")));
         }
         let writer = c.manage;
-        let mut want: BTreeSet<String> = READER.iter().map(|s| (*s).to_owned()).collect();
-        if writer {
-            want.extend(WRITER.iter().map(|s| (*s).to_owned()));
-        }
-        for kind in &l.kinds {
-            let (_, t) = definition(kind)?;
-            let all = if writer {
-                vec![&t.create, &t.read, &t.update, &t.delete, &t.list]
-            } else {
-                vec![&t.read, &t.list]
-            };
-            want.extend(all.into_iter().flatten().flat_map(|h| h.permissions.iter().cloned()));
-            if writer {
-                want.extend(own_calls(kind).iter().map(|s| (*s).to_owned()));
-            }
+        let need = access::needs(&l.kinds, writer)
+            .map_err(|e| Fault::new("UnknownType", e).fix("install a newer package of types"))?;
+        // A right can be limited to some resources. Then it is asked for one of them, with the facts it depends on.
+        let names = access::Names::new(&c.place.account, &l.installation);
+        let mut parts: BTreeMap<_, Vec<String>> = BTreeMap::new();
+        for a in need.actions {
+            parts.entry(access::limit(&a).example(&names, &a)).or_default().push(a);
         }
         let role = format!("arn:aws:iam::{}:role/{name}", c.place.account);
+        let missing =
+            |action: String| MissingRight { role: if writer { "writer" } else { "reader" }.into(), action };
         let mut out = Vec::new();
-        let want: Vec<String> = want.into_iter().collect();
-        for part in want.chunks(50) {
-            let mut f = vec![("PolicySourceArn".to_owned(), role.clone())];
-            f.extend(
-                part.iter().enumerate().map(|(i, a)| (format!("ActionNames.member.{}", i + 1), a.clone())),
-            );
-            let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-            let x = self.patient(|| self.client.query(c, "iam", "SimulatePrincipalPolicy", &f)).await;
-            let x = match x {
-                // Without the right to ask, this is the first one that is missing.
-                Err(e) if denied(&e) => {
-                    return Ok(vec![MissingRight {
-                        role: if writer { "writer" } else { "reader" }.into(),
-                        action: "iam:SimulatePrincipalPolicy".into(),
-                    }]);
-                }
-                x => x.map_err(|e| fault(&e))?,
-            };
-            for r in x.list("EvaluationResults", "member") {
-                if r.text("EvalDecision") != "allowed" {
-                    out.push(MissingRight {
-                        role: if writer { "writer" } else { "reader" }.into(),
-                        action: r.text("EvalActionName"),
-                    });
-                }
+        for ((on, facts), actions) in parts {
+            let mut same = vec![("PolicySourceArn".to_owned(), role.clone())];
+            same.extend(on.map(|r| ("ResourceArns.member.1".into(), r)));
+            for (i, (k, v)) in facts.into_iter().enumerate() {
+                let at = |what: &str| format!("ContextEntries.member.{}.{what}", i + 1);
+                let kind = if v == "true" { "boolean" } else { "string" };
+                same.push((at("ContextKeyName"), k.into()));
+                same.push((at("ContextKeyType"), kind.into()));
+                same.push((at("ContextKeyValues.member.1"), v));
+            }
+            for part in actions.chunks(50) {
+                let mut f = same.clone();
+                f.extend(
+                    part.iter()
+                        .enumerate()
+                        .map(|(i, a)| (format!("ActionNames.member.{}", i + 1), a.clone())),
+                );
+                let f: Vec<(&str, &str)> = f.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+                let x = self.patient(|| self.client.query(c, "iam", "SimulatePrincipalPolicy", &f)).await;
+                let x = match x {
+                    // Without the right to ask, this is the first one that is missing.
+                    Err(e) if denied(&e) => return Ok(vec![missing("iam:SimulatePrincipalPolicy".into())]),
+                    x => x.map_err(|e| fault(&e))?,
+                };
+                let all = x.list("EvaluationResults", "member");
+                let no = all.iter().filter(|r| r.text("EvalDecision") != "allowed");
+                out.extend(no.map(|r| missing(r.text("EvalActionName"))));
             }
         }
+        out.sort_by(|a, b| a.action.cmp(&b.action));
         Ok(out)
     }
     /// Everything of one target, for callers outside this crate.

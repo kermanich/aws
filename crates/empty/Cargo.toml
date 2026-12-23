@@ -7,7 +7,6 @@ publish.workspace = true
 [dependencies]
 kermanich-engine-aws.workspace = true
 kermanich-aws-wire.workspace = true
-kermanich-aws-types.workspace = true
 kermanich-types.workspace = true
 kermanich-model.workspace = true
 kermanich-proto.workspace = true

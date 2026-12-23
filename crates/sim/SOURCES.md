@@ -34,13 +34,37 @@ The simulation must behave like AWS and not like our engine wants AWS to be. Eac
 |---|---|
 | A reading shows an old state for up to 2 s, a list for up to 10 s | **guess**; that it happens is documented for EC2 and IAM. `points.rs` also runs with 40 s and 55 s |
 | A new role cannot be used for up to 8 s | IAM's delay is documented, its length is a **guess** |
+| A machine with a new instance profile is refused as long: `Invalid IAM Instance Profile name`. Making the launch template does not check it | read in terraform-provider-aws `internal/service/ec2/ec2_instance.go` at `b65a163d64ed`, which tries again for this message (about 10 seconds); that the template is not checked is a **guess** |
 | A database needs 5–15 minutes | user guide: "several minutes"; the numbers are a **guess** |
 | All other times | **guess** |
+
+## Rights, and proofs that lie on no disk
+
+| Behaviour | Ground |
+|---|---|
+| A deny is stronger than every allow; without an allow nothing is allowed; a boundary limits, and gives nothing | IAM user guide, "Policy evaluation logic", "Permissions boundaries" |
+| `StringEquals`, `StringLike`, `Bool`, `ArnLike`, `ArnEquals`, `Null`, `…IfExists`; a key that is not there equals nothing | IAM user guide, "Condition operators". Of the others none is known here, and then an allow does not count and a deny does |
+| Actions on roles know `iam:PermissionsBoundary`; `CreateTags` at a create knows `ec2:CreateAction`; machines and disks know `aws:ResourceTag` | Service Authorization Reference, IAM and EC2 |
+| On which resource Cloud Control asks for a right, and which rights are only needed with one property | Service Authorization Reference where it says so, otherwise a **guess** |
+| `SimulatePrincipalPolicy` takes a resource and facts, and counts the boundary | model `iam`. Without a resource it asks for `*`, and a deny for some machines does not count then: **guess** |
+| Attached policies: at most 10 for a role | IAM user guide, "IAM and AWS STS quotas" |
+| Roles Anywhere: the text that is signed, the header `X-Amz-X509`, the serial number as a decimal number | Roles Anywhere user guide, "The IAM Roles Anywhere authentication signing process" |
+| The certificate is signed by the anchor, is no authority itself, has `Digital Signature`, a subject, and counts now | Roles Anywhere user guide, "The IAM Roles Anywhere trust model" |
+| Aliases in place of both ARNs; trust policies see the real ARN | Roles Anywhere user guide, "CreateSession API" and the page on aliases |
+| The profile lists the role. The session is no longer than the profile and the role allow | the same, "CreateSession API" |
+| A name for the session that the profile does not accept: 403 | **guess** |
+| Machines: a token first (`PUT /latest/api/token`), then the role and its keys; 401 without a token | EC2 user guide, "Use IMDSv2" |
+| CloudFormation: `Ref` and `Fn::GetAtt`, what is no longer in the file is deleted | CloudFormation user guide. Everything happens at once, and order and going back after a failure are **not simulated** |
+| CloudFormation: parameters with allowed values, conditions, `DependsOn`, outputs, `Fn::Sub`, `Fn::Select`, `Fn::GetAZs`, `Fn::Cidr`, `Fn::If`, `Fn::Equals` | CloudFormation user guide, "Template reference". Other functions are refused. A parameter `resolve:ssm:` for the image is not looked up |
+| A change of nothing but tags of a machine or disk asks only for the rights on tags | **guess** |
+| Machines get an address of their subnet, and a public one where the subnet gives them | EC2 user guide, "IP addressing". Which address is a **guess** |
 
 ## The services
 
 | Behaviour | Ground |
 |---|---|
+| Prices: lines of the public price list for eu-central-1 of 2026-12-22, for a few things. Filters compare whole values | `pricing.us-east-1.amazonaws.com/offers/v1.0/aws`, model `pricing`. An unknown field in a filter finds nothing: **guess** |
+| Costs: the same made-up bill for every day, all of it estimated. Nothing is added up from what is there | model `ce` for the form |
 | VPC: host bits in the network are cut off. A VPC with content cannot be deleted. The default security group goes with it | model `ec2`, `CreateVpc`, `DeleteVpc` |
 | Security group: without a rule for outgoing traffic AWS adds one that allows everything | EC2 user guide |
 | S3: new buckets are encrypted and closed to the public | S3 user guide |
@@ -97,6 +121,8 @@ API reference `2016-11-15` and the EBS user guide, read on 2026-12-21.
 | `DescribeInstances` lists the disk an instance starts from and those attached, under `blockDeviceMapping`, with `rootDeviceName` | API, `DescribeInstances`, `Instance`, `InstanceBlockDeviceMapping` |
 | The name of the disk it starts from, `/dev/xvda` | **guess**: it depends on the image |
 | The subnet decides the zone of an instance | API, `RunInstances` (`SubnetId`) |
+| Other `LaunchTemplateData` makes the next version, and the older ones stay | EC2 user guide, "Modify a launch template (manage launch template versions)"; CloudFormation reference, `AWS::EC2::LaunchTemplate`, "Update requires: No interruption" |
 | A new launch template has a first version, and an ID | API, `CreateLaunchTemplate`, `LaunchTemplate`. That the ID starts with `lt-` and the first version is 1 and the default is a **guess** |
 | How Cloud Control words these errors | **guess**: code and text as EC2 gives them |
 | Content of a disk, and who has it mounted | not simulated. The test says it |
+| `AttachmentType` of `AWS::EC2::VPCGatewayAttachment` is `IGW` or `VGW` | the schema says only what it is for. The two words are a **guess**. If AWS writes another one, an import from Terraform leaves the gateway in Terraform and says so |

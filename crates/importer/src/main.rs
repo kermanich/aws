@@ -24,6 +24,9 @@ enum What {
         /// Fails if a type has no entry in the data list. For releases.
         #[arg(long)]
         release: bool,
+        /// What the package calls itself. Otherwise the day of today
+        #[arg(long)]
+        version: Option<String>,
     },
     /// Shows what another package changes for some kinds, or for all
     Compare { old: PathBuf, new: PathBuf, kinds: Vec<String> },
@@ -46,15 +49,15 @@ enum What {
 fn run(a: Args) -> Result<(), String> {
     let read = |p: &PathBuf| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
     match a.what {
-        What::Build { schemas: from, data, to, release } => {
+        What::Build { schemas: from, data, to, release, version } => {
             let list = DataList::parse(&data.display().to_string(), &read(&data)?)?;
             let from = from.unwrap_or_else(default_schemas);
             let source = match std::fs::read(&from) {
                 Ok(b) => Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect(),
                 Err(_) => from.display().to_string(),
             };
-            let today = jiff::Timestamp::now().strftime("%Y.%m.%d").to_string();
-            let b = build(&schemas(&from)?, &list, &today, &source)?;
+            let version = version.unwrap_or_else(|| jiff::Timestamp::now().strftime("%Y.%m.%d").to_string());
+            let b = build(&schemas(&from)?, &list, &version, &source)?;
             if release && !b.missing.is_empty() {
                 return Err(format!("not in the data list: {}", b.missing.join(", ")));
             }

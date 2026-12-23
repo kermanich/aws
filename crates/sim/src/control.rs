@@ -1,6 +1,8 @@
 //! AWS Cloud Control API, version 2021-09-30. Model: `cloudcontrol/service/2021-09-30`, behaviour:
 //! user guide, pages "resource-operations-*".
-use crate::{Answer, Call, Fail, HOUR, SECOND, World, ec2, elb, fail, iam, patch, schema, schemas, types};
+use crate::{
+    Answer, Call, Fail, HOUR, SECOND, World, asks, ec2, elb, fail, iam, patch, schema, schemas, types,
+};
 use serde_json::{Value as Json, json};
 
 #[derive(Clone, Debug)]
@@ -122,12 +124,22 @@ pub(crate) fn call(w: &mut World, c: &Call, action: &str) -> Result<Answer, Fail
         return fail(405, "UnsupportedActionException", text);
     }
     let permissions = schema["handlers"][handler]["permissions"].as_array().cloned().unwrap_or_default();
-    // The call is made in the name of the caller. Not every named right is always needed, but which
-    // ones are is not published; so one that is missing is enough to fail.
-    let lacks =
-        permissions.iter().filter_map(Json::as_str).find(|p| !iam::may(w, &c.who, p)).map(str::to_owned);
-    let denied = lacks.map(|p| format!("User: {} is not authorized to perform: {p}", iam::name(&c.who)));
     let place = types::place(&kind, &c.region);
+    // The call is made in the name of the caller. Not every named right is always needed, but which
+    // ones are is mostly not published; so one that is missing is enough to fail.
+    let old = match handler {
+        "create" | "list" => Json::Null,
+        _ => w.real(&place, &kind, &text("Identifier")).map(|o| o.model.clone()).unwrap_or_default(),
+    };
+    let sent = |k: &str| serde_json::from_str::<Json>(&text(k)).unwrap_or_default();
+    let new = match handler {
+        "create" => sent("DesiredState"),
+        "update" => patch::apply(&old, &sent("PatchDocument")).unwrap_or_default(),
+        _ => Json::Null,
+    };
+    let work = asks::Work { kind: &kind, region: &c.region, handler, old: &old, new: &new };
+    let all = permissions.iter().filter_map(Json::as_str).flat_map(|p| w.asks(p, &work));
+    let denied = all.into_iter().find(|a| !iam::may_ask(w, &c.who, a)).map(|a| iam::refusal(&c.who, &a));
     match handler {
         "read" => {
             if let Some(d) = denied {

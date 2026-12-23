@@ -21,6 +21,7 @@ kermanich-aws-sim = { path = "crates/sim" }
 kermanich-engine-aws = { path = "crates/engine" }
 kermanich-aws-broker = { path = "crates/broker" }
 kermanich-aws-empty = { path = "crates/empty" }
+kermanich-aws-access = { path = "crates/access" }
 # The final test runs a whole core inside itself. Nothing that is shipped needs these two.
 kermanich-sign = { path = "../sdk/crates/sign" }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize", "alloc"] }
@@ -34,6 +35,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros", "sync", "time", "signal", "process"] }
 thiserror = "2"
 sha2 = "0.10"
+base64 = "0.22"
+ring = "0.17"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+x509-parser = { version = "0.18", features = ["verify"] }
 hmac = "0.12"
 fastrand = "2"
 zip = { version = "8", default-features = false, features = ["deflate"] }

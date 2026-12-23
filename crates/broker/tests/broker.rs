@@ -1,4 +1,4 @@
-use kermanich_aws_broker::{Broker, accounts};
+use kermanich_aws_broker::{Broker, Proof, accounts};
 use kermanich_aws_sim::{Aws, Settings};
 use kermanich_proto::cloud::{BrokerReply, BrokerRequest, Credential, Place, Role};
 use serde_json::json;
@@ -31,7 +31,7 @@ fn set_up(reader: &str) -> (Broker, Aws) {
         key.display()
     );
     let accounts = accounts("accounts.yaml", text.as_bytes()).unwrap();
-    (Broker { accounts, transport: Arc::new(sim.clone()), clock: Arc::new(|| NOW) }, sim)
+    (Broker::with_keys(accounts, Arc::new(sim.clone()), Arc::new(|| NOW)), sim)
 }
 async fn lend(b: &Broker, account: &str, role: Role) -> Result<Credential, String> {
     match b.answer(BrokerRequest::Lend { place: place(account), role, reason: "01abc/x y".into() }).await {
@@ -71,6 +71,25 @@ async fn a_role_that_leads_to_another_account_is_not_lent() {
 fn settings_that_would_let_a_plan_write() {
     let read = |t: &str| accounts("f", t.as_bytes()).unwrap_err();
     assert!(read("aws:\n  \"123456789012\": {reader: a, writer: a, key: /k}\n").contains("the same role"));
-    assert!(read("aws:\n  \"123456789012\": {reader: a, writer: b}\n").contains("either"));
+    assert!(read("aws:\n  \"123456789012\": {reader: a, writer: b}\n").contains("exactly one"));
+    let one = |proof: &str| {
+        let t = format!("aws:\n  \"123456789012\": {{reader: a, writer: b, {proof}}}\n");
+        accounts("f", t.as_bytes()).map(|a| a["123456789012"].proof.clone())
+    };
+    assert_eq!(one("machine: true").unwrap(), Proof::Machine);
+    let c = Proof::Certificate { region: "eu-central-1".into(), alias: "kermanich-prod".into() };
+    assert_eq!(one("certificate: {region: eu-central-1, alias: kermanich-prod}").unwrap(), c);
+    for bad in [
+        "machine: false",
+        "machine: true, key: /k",
+        "machine: false, key: /k",
+        "certificate: {region: eu-central-1}, token: /t",
+        "certificate: {region: eu-central-1}",
+        "certificate: {region: evil.example.com/, alias: a}",
+        "certificate: {region: eu-central-1, alias: \"a/b\"}",
+        "certificate: true",
+    ] {
+        assert!(one(bad).is_err(), "{bad}");
+    }
     assert!(read("aws:\n  \"12\": {reader: a, writer: b, key: /k}\n").contains("no account"));
 }

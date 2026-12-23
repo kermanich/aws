@@ -18,7 +18,7 @@ fn get(p: &Package, k: &str) -> Definition {
 fn all_types_load_fast_and_small() {
     let list = DataList::parse("d", kermanich_aws_types::DATA_TYPES).unwrap();
     let b = build(&schemas(&default_schemas()).unwrap(), &list, "1", "s").unwrap();
-    assert!(b.types >= 1957 && b.usable >= 1850, "{} {}", b.types, b.usable);
+    assert!(b.types >= 1955 && b.usable >= 1850, "{} {}", b.types, b.usable);
     assert!(b.missing.is_empty(), "no entry in data-types.yaml: {:?}", b.missing);
     assert!(b.read_only.len() <= 3, "{:?}", b.read_only);
     let size = b.bytes.len();

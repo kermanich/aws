@@ -202,8 +202,13 @@ async fn a_machine_that_holds_a_disk_needs_a_signature() {
     f.until(&b, "a person is asked", 10, asks_for_the_third).await;
     f.pass(&b, 10).await;
     assert!(b.real(INSTANCE).iter().any(|i| i.id == id), "it went without a signature");
+    // Three again: this one has left the list and cannot join twice, so it still goes, and only then comes a new one.
+    b.apply(&group(&b, 3)).await;
+    f.pass(&b, 10).await;
+    assert!(asks_for_the_third(&b) && b.real(INSTANCE).iter().any(|i| i.id == id), "{}", b.state());
     b.life.permit(THIRD).await.unwrap();
-    f.until(&b, "it goes once signed", 20, |b| instances(b) == 2).await;
+    f.until(&b, "another one joins", 60, |b| on_list(b) == 3).await;
+    assert!(instances(&b) == 3 && !b.real(INSTANCE).iter().any(|i| i.id == id), "{}", b.state());
 }
 
 #[tokio::test(start_paused = true)]
@@ -221,6 +226,17 @@ async fn a_machine_that_never_joined_needs_a_signature() {
     f.until(&b, "a person is asked", 10, asks_for_the_third).await;
     f.pass(&b, 10).await;
     assert_eq!(instances(&b), 3);
+
+    // The files have three again: the question is gone, and who answers it late deletes nothing.
+    let old = b.life.view().rows::<OpRow>("").into_iter().find(|o| o.label == THIRD).unwrap();
+    let p = b.apply(&group(&b, 3)).await;
+    assert!(!p.lines.iter().any(|l| l.object.starts_with(INSTANCE)), "it stays: {:?}", p.lines);
+    f.until(&b, "nobody is asked any more", 10, |b| asked(b).is_empty()).await;
+    let _ = b.life.sign(&old.id).await;
+    let b = b.restart();
+    f.pass(&b, 60).await;
+    assert!(instances(&b) == 3 && b.real(INSTANCE).iter().any(|i| i.id == id), "{}", b.state());
+    assert!(asked(&b).is_empty());
 }
 
 /// A member of the core has another key than the node beside it, so its address tells where it is.
@@ -248,6 +264,14 @@ async fn a_machine_of_the_core_is_never_removed() {
     // The member has moved away.
     cores(&b, &[AWAY]);
     f.until(&b, "it goes", 30, |b| instances(b) == 2).await;
+}
+
+/// Do all conditions hold for the third machine, as the store is now?
+fn good_now(b: &Bench, id: &str) -> bool {
+    let (o, v) = (b.object(THIRD), b.life.view());
+    assert_eq!(o.status.get("identifier").and_then(Value::as_text), Some(id));
+    let handle = v.work(&o.id).handle;
+    facts(&v, &[core_at(AWAY)], &o, handle.as_deref()).is_some_and(|f| f.all_hold())
 }
 
 /// What the gate finds in the store, with each condition taken away on its own. The machine is off the list
@@ -282,7 +306,7 @@ async fn each_condition_alone_is_enough_for_a_signature() {
         o
     };
     let none = ("attachedDisks", Some(Value::Int(0)));
-    let o = with(&[none.clone()]);
+    let o = with(std::slice::from_ref(&none));
     let good = || holds(&o, &away, Some(&handle));
     assert!(!holds(&real, &away, Some(&handle)), "the unknown disk");
     assert!(good(), "{:?}", facts(&b.life.view(), &away, &o, Some(&handle)));
@@ -359,9 +383,40 @@ async fn each_condition_alone_is_enough_for_a_signature() {
     b.apply(&group(&b, 2)).await;
     assert!(b.sim.erase(REGION, "AWS::EC2::VolumeAttachment", &attachment));
     f.pass(&b, 30).await;
+    // A new core looks at everything again.
+    let b = b.restart();
+    cores(&b, &[AWAY]);
+    f.pass(&b, 60).await;
+    assert!(good_now(&b, &id), "something else than the question keeps it");
     assert!(b.real(INSTANCE).iter().any(|i| i.id == id), "it went without a signature");
+    assert!(asks_for_the_third(&b), "{:?}", asked(&b));
+    // A signature that has run out is no yes. It is asked for again.
+    let of_third = |v: &View| v.rows::<OpRow>("").into_iter().find(|op| op.label == THIRD).unwrap();
+    write(&b, |tx, v| {
+        let at = Some(tx.now - 2 * 3_600_000);
+        tx.put(OpRow { kind: OpKind::Permit { at }, ..of_third(v) });
+    })
+    .await;
+    assert!(!asks_for_the_third(&b));
+    let b = b.restart();
+    cores(&b, &[AWAY]);
+    f.pass(&b, 60).await;
+    assert!(good_now(&b, &id), "something else than the question keeps it");
+    assert!(b.real(INSTANCE).iter().any(|i| i.id == id), "an old signature was taken for a new one");
+    assert!(asks_for_the_third(&b), "{:?}", asked(&b));
     b.life.permit(THIRD).await.unwrap();
     f.until(&b, "it goes once signed", 20, |b| !b.real(INSTANCE).iter().any(|i| i.id == id)).await;
+
+    // The usual case: everything holds from the beginning, so nobody is asked, and the machine goes.
+    b.apply(&group(&b, 1)).await;
+    let said = |b: &Bench| -> Vec<String> {
+        let all = b.life.view().audit().into_iter();
+        all.filter(|e| e.label == "AWS::EC2::Instance/web-2").map(|e| e.what).collect()
+    };
+    f.until(&b, "the next one goes", 30, |b| said(b).iter().any(|w| w == "removed")).await;
+    assert_eq!((instances(&b), on_list(&b)), (1, 1));
+    let said = said(&b);
+    assert!(!said.iter().any(|w| w == "waits for a person"), "{said:?}");
 }
 
 /// Another machine of the group is being emptied by a person: the group waits.

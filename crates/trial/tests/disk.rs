@@ -7,18 +7,26 @@ mod bench;
 use bench::{Bench, REGION, TARGET, minutes};
 use kermanich_aws_sim::Settings;
 use kermanich_control::{
-    builtin::aws::volume::{ATTACHMENT, DISK, order},
-    db::{CopyRow, OpKind, OpRow, VolumeRow},
+    builtin::aws::{
+        bucket::{BUCKET, POLICY},
+        domain::RECORD,
+        entry::{BALANCER, LISTENER, TARGETS},
+        volume::{ATTACHMENT, DISK, order},
+    },
+    db::{CopyRow, OpKind, OpRow, Tx, View, VolumeRow},
     nodes::{MachineRow, NodeState},
 };
-use kermanich_model::{Id, Loss, Value};
-use kermanich_proto::node::{EBS, ENCRYPTS, Phase, VolumeIs, VolumeWant};
+use kermanich_model::{Id, Loss, Object, State, Value};
+use kermanich_proto::{
+    client::Request,
+    node::{EBS, ENCRYPTS, Phase, VolumeIs, VolumeWant},
+};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const INSTANCE: &str = "AWS::EC2::Instance";
 const DATA: &str = "kind: Volume\nname: data\nspec:\n  class: aws\n  size: 10Gi\n";
-const APP: &str = "---\nkind: Service\nname: app\nspec:\n  copies: 1\n  pod:\n    containers:\n      main:\n        image: r.example/app@sha256:0000000000000000000000000000000000000000000000000000000000000000\n        resources: {cpu: 100m, memory: 100Mi}\n  uses: [{ref: Volume/data, at: /data}]\n";
+const APP: &str = "---\nkind: Service\nname: app\nspec:\n  copies: 1\n  pod:\n    containers:\n      main:\n        image: r.example/app@sha256:1111111111111111111111111111111111111111111111111111111111111111\n        resources: {cpu: 100m, memory: 100Mi}\n  uses: [{ref: Volume/data, at: /data}]\n";
 
 /// The machines of a test: which of them run, and what their agents have done.
 #[derive(Default)]
@@ -505,4 +513,254 @@ async fn whatever_happens_only_one_machine_writes() {
     }
     f.until(&b, "it runs in the end", 120, |b, _| runs_on(b).is_some()).await;
     assert_eq!((f.made.len(), b.real(DISK).len()), (1, 1));
+}
+
+/// What was changed in the account since then, as `action kind`. Questions are not in it.
+fn changed(b: &Bench, since: u64) -> Vec<String> {
+    let asks = |a: &str| ["Get", "List", "Describe", "Head", "Assume"].iter().any(|p| a.starts_with(p));
+    let all = b.sim.log().into_iter().filter(|e| e.at > since && !asks(&e.action));
+    all.map(|e| format!("{} {}", e.action, e.kind).trim_end().to_owned()).collect()
+}
+/// One of each kind that AWS does the work for, and a program that uses the disk.
+fn one_of_each(b: &Bench) -> String {
+    let zone = b.sim.make(REGION, "AWS::Route53::HostedZone", json!({"Name": "example.com."})).unwrap();
+    let (vpc, s) = (&b.vpc, &b.subnets);
+    format!(
+        "{}---\nkind: Bucket\nname: media\nspec: {{class: aws}}\n---\n\
+         kind: Entry\nname: public\nspec:\n  class: aws\n  aws: {{vpc: {vpc}, subnets: [{}, {}]}}\n---\n\
+         kind: Domain\nname: shop\nspec:\n  dnsName: shop.example.com\n  visibility: public\n  class: aws\n  \
+         to: Entry/public\n  aws: {{zone: {zone}}}\n---\n\
+         kind: NodeGroup\nname: web\nspec:\n  class: aws\n  machines: 2\n  \
+         aws: {{type: t4g.small, image: ami-0123456789abcdef0, subnet: {}}}\n",
+        both(),
+        s[0],
+        s[1],
+        s[0]
+    )
+}
+const OURS: [&str; 6] =
+    ["Service/app", "Volume/data", "Bucket/media", "Entry/public", "Domain/shop", "NodeGroup/web"];
+/// Instances of the group. They are no machines of the fleet: nobody plays their agents.
+fn group(b: &Bench, f: &Fleet) -> BTreeSet<String> {
+    let ours: Vec<&String> = f.instances.values().collect();
+    b.real(INSTANCE).into_iter().map(|i| i.id).filter(|i| !ours.contains(&i)).collect()
+}
+/// Where the balancer sends callers.
+fn behind(b: &Bench) -> BTreeSet<String> {
+    let all =
+        b.real(TARGETS).into_iter().flat_map(|g| g.model["Targets"].as_array().cloned().unwrap_or_default());
+    all.map(|t| t["Id"].as_str().unwrap().to_owned()).collect()
+}
+/// What the public name leads to.
+fn name(b: &Bench) -> Option<Json> {
+    let all = b.real(RECORD);
+    all.into_iter().find(|r| r.model["Name"] == "shop.example.com").map(|r| r.model["AliasTarget"].clone())
+}
+/// Who is there of the kinds whose loss hurts, by ID.
+fn kept(b: &Bench) -> [Vec<String>; 3] {
+    [BUCKET, BALANCER, DISK].map(|k| b.real(k).into_iter().map(|o| o.id).collect())
+}
+/// How many there are of each kind that a repeated create could double.
+fn counts(b: &Bench) -> [usize; 7] {
+    [RECORD, LISTENER, TARGETS, BUCKET, POLICY, BALANCER, DISK].map(|k| b.real(k).len())
+}
+fn addresses(all: &[u8]) -> BTreeSet<String> {
+    all.iter().map(|n| format!("10.0.1.{n}")).collect()
+}
+async fn all_of_it_works(b: &Bench, f: &mut Fleet) {
+    f.until(b, "all of it works", 60, |b, f| {
+        runs_on(b).is_some() && group(b, f).len() == 2 && name(b).is_some() && behind(b) == addresses(&[1, 2])
+    })
+    .await;
+    f.pass(b, 60).await;
+    assert!(kept(b).iter().all(|t| t.len() == 1), "{:?}", kept(b));
+    assert_eq!(counts(b), [2, 2, 2, 1, 1, 1, 1]);
+}
+fn waits(b: &Bench, label: &str) -> bool {
+    b.life.view().work(&b.object(label).id).waits.is_some()
+}
+
+/// Everything leaves the repository. Until a person has signed, that is as if nobody had asked for it: the
+/// account hears of nothing, and all of it goes on working, also what follows its machine or replaces one.
+#[tokio::test(start_paused = true)]
+async fn a_delete_that_waits_changes_nothing() {
+    let mut b = Bench::new(Settings { read_lag: 20_000, ..Settings::default() });
+    let mut f = Fleet::new(&b, &["a", "a"]).await;
+    let all = one_of_each(&b);
+    b.apply(&all).await;
+    all_of_it_works(&b, &mut f).await;
+    let (alias, was, things, many) = (name(&b), group(&b, &f), kept(&b), counts(&b));
+    let passes_on = unasked(&b);
+
+    // Hours, and another core in the middle of them.
+    let now = b.trial.machine.world.now();
+    b.life.apply(&b.empty(), TARGET).await.unwrap();
+    f.pass(&b, 90).await;
+    b = b.restart();
+    f.pass(&b, 90).await;
+    assert_eq!(changed(&b, now), Vec::<String>::new(), "{}", b.state());
+    assert_eq!(unasked(&b), passes_on, "the listeners and target groups are the same ones\n{}", b.state());
+    for label in OURS {
+        assert!(waits(&b, label), "{label} was not ordered to go\n{}", b.state());
+    }
+    assert!(!asked(&b).is_empty());
+
+    // The disk still follows its program, and the balancer the machines.
+    let from = runs_on(&b).unwrap();
+    b.drain(from, true).await;
+    f.until(&b, "it runs elsewhere", 30, |b, _| runs_on(b).is_some_and(|n| n != from)).await;
+    f.until(&b, "the balancer knows", 30, |b, _| behind(b) == addresses(&[3 - from])).await;
+    b.drain(from, false).await;
+    f.until(&b, "and that it is back", 30, |b, _| behind(b) == addresses(&[1, 2])).await;
+    // A machine of the group vanishes from the account. That is found when AWS is asked again, within a day. A machine
+    // counts as holding data, so a person is asked first, with a delete that waits or without. Then there is a new one.
+    let lost = was.first().unwrap();
+    assert!(b.sim.erase(REGION, INSTANCE, lost));
+    let question = |b: &Bench| {
+        let all = b.life.view().rows::<OpRow>("");
+        all.into_iter().find(|o| {
+            o.label.starts_with(INSTANCE)
+                && matches!(&o.kind, OpKind::Question { code, answer: None, .. } if code == "DataMissing")
+        })
+    };
+    f.until(&b, "a person is asked about the machine", 30 * 60, |b, _| question(b).is_some()).await;
+    let answer = Request::Answer { question: question(&b).unwrap().id, choice: "create-empty".into() };
+    b.life.ask(answer).await.unwrap();
+    f.until(&b, "it is replaced", 120, |b, f| {
+        let is = group(b, f);
+        is.len() == 2 && !is.contains(lost) && is.intersection(&was).count() == 1
+    })
+    .await;
+    f.pass(&b, 60).await;
+    assert_eq!((&name(&b), &kept(&b), &counts(&b)), (&alias, &things, &many), "{}", b.state());
+    assert_eq!(unasked(&b), passes_on, "{}", b.state());
+    let ends = |c: &String| c.starts_with("Delete") || c.starts_with("Terminate");
+    let ended: BTreeSet<String> = changed(&b, now).into_iter().filter(ends).collect();
+    assert!(ended.iter().all(|d| d.ends_with(ATTACHMENT)), "{ended:?}");
+
+    // The files come back, and nobody has signed. Nothing is made a second time.
+    let (now, machines) = (b.trial.machine.world.now(), group(&b, &f));
+    b.apply(&all).await;
+    f.pass(&b, 90).await;
+    assert_eq!(changed(&b, now), Vec::<String>::new(), "{}", b.state());
+    assert_eq!((&name(&b), &kept(&b), &counts(&b)), (&alias, &things, &many), "{}", b.state());
+    assert_eq!((group(&b, &f), unasked(&b)), (machines, passes_on));
+    assert!(asked(&b).is_empty() && OURS.iter().all(|l| !waits(&b, l)), "{:?}\n{}", asked(&b), b.state());
+
+    // Once more, and signed: all of it goes. The disk is kept for seven days, and its end is a question of its own.
+    // Until both are signed, nothing that was written may be gone: the fleet looks at that with every tick.
+    b.life.apply(&b.empty(), TARGET).await.unwrap();
+    let mut signed = BTreeSet::new();
+    for _ in 0..60 * 24 * 9 {
+        for o in asked(&b) {
+            if b.life.permit(&o.label).await.is_ok() {
+                signed.insert(format!("{} {}", o.label, o.step));
+            }
+        }
+        if signed.iter().filter(|s| s.contains("Volume/data")).count() >= 2 {
+            f.written.clear();
+        }
+        f.pass(&b, 1).await;
+        if b.life.of(&b.id).is_empty() {
+            break;
+        }
+    }
+    println!("signed: {signed:#?}");
+    assert!(b.life.of(&b.id).is_empty(), "{}", b.state());
+    assert_eq!((counts(&b), group(&b, &f).len()), ([0; 7], 0));
+}
+
+/// Those that an older version ended without ever asking, by ID.
+fn unasked(b: &Bench) -> [Vec<String>; 2] {
+    [LISTENER, TARGETS].map(|k| b.real(k).into_iter().map(|o| o.id).collect())
+}
+/// Changes what the core knows about every object that is ordered to go.
+async fn rewrite(b: &Bench, f: impl Fn(&mut Tx, &View, Object)) {
+    for _ in 0..50 {
+        let (mut tx, v) = (b.life.db.tx("test"), b.life.view());
+        v.of_target(&b.id).into_iter().for_each(|o| f(&mut tx, &v, o));
+        if b.life.db.commit(tx).await.is_ok() {
+            return;
+        }
+    }
+    panic!("the store was always busy");
+}
+/// What the release of 22 December 2026 let go without a signature, measured with its code against this simulator:
+/// everything that loses nothing itself, as soon as an hour had passed and a new core looked.
+const LET_GO: [&str; 6] = ["Service/app", "Domain/shop", RECORD, LISTENER, TARGETS, POLICY];
+/// What an account lost by that comes back with the first core of a newer version, before anybody has synced or signed,
+/// as far as the store still knows of it. The rest comes back with the files.
+#[tokio::test(start_paused = true)]
+async fn what_an_older_version_took_away_comes_back() {
+    let mut b = Bench::new(Settings { read_lag: 20_000, ..Settings::default() });
+    let mut f = Fleet::new(&b, &["a", "a"]).await;
+    let all = one_of_each(&b);
+    b.apply(&all).await;
+    all_of_it_works(&b, &mut f).await;
+    let (alias, was, things, many) = (name(&b).unwrap(), group(&b, &f), kept(&b), counts(&b));
+
+    // The order as the older version gave it, and what it did after that.
+    b.life.apply(&b.empty(), TARGET).await.unwrap();
+    rewrite(&b, |tx, v, o| {
+        let mut w = v.work(&o.id);
+        let Some(order) = w.waits.take() else { return };
+        tx.save(Some(&o), &Object { state: State::Retiring, ..o.clone() });
+        w.restart(&order.plan, order.surprise);
+        w.over.clear();
+        w.begun = true;
+        tx.put(w);
+    })
+    .await;
+    f.written.clear();
+    for _ in 0..90 {
+        for o in asked(&b).iter().filter(|o| LET_GO.iter().any(|l| o.label.starts_with(l))) {
+            b.life.permit(&o.label).await.unwrap();
+        }
+        f.pass(&b, 1).await;
+    }
+    assert_eq!(counts(&b), [0, 0, 0, 1, 0, 1, 1], "{}", b.state());
+    let warning = |b: &Bench| {
+        let e = b.object("Entry/public").status;
+        e.get("warning").and_then(Value::as_text).unwrap_or_default().to_owned()
+    };
+    assert!(warning(&b).ends_with("so it passes nothing on"), "{}", b.state());
+    for label in ["Service/app", "Domain/shop"] {
+        assert!(b.life.object(label).is_none(), "{label}\n{}", b.state());
+    }
+    assert_eq!((&kept(&b), &group(&b, &f)), (&things, &was), "these wait for a signature");
+    let about_machines: Vec<OpRow> =
+        asked(&b).into_iter().filter(|o| o.label.starts_with(INSTANCE)).collect();
+    assert_eq!(about_machines.len(), 2);
+    // It had no mark, and then comes the newer one.
+    rewrite(&b, |tx, v, o| {
+        let mut w = v.work(&o.id);
+        w.begun = false;
+        tx.put(w);
+    })
+    .await;
+    b = b.restart();
+    f.pass(&b, 60).await;
+    assert_eq!(counts(&b), [0, 2, 2, 1, 1, 1, 1], "{}", b.state());
+    assert_eq!((&kept(&b), &group(&b, &f)), (&things, &was));
+    assert_eq!((behind(&b), warning(&b)), (addresses(&[1, 2]), String::new()));
+    for label in ["Volume/data", "Bucket/media", "Entry/public", "NodeGroup/web"] {
+        assert!(waits(&b, label), "{label} is still ordered to go\n{}", b.state());
+    }
+    // What was gone altogether comes back with the files. The program finds its disk, and the name its balancer.
+    b.apply(&all).await;
+    f.until(&b, "the program runs", 30, |b, _| runs_on(b).is_some()).await;
+    f.pass(&b, 60).await;
+    assert_eq!((&kept(&b), &group(&b, &f), counts(&b), f.made.len()), (&things, &was, many, 1));
+    assert_eq!(name(&b).unwrap()["DNSName"], alias["DNSName"]);
+    // Somebody signs one of the old questions late, from an open page or a saved command. The machine is wanted again.
+    let now = b.trial.machine.world.now();
+    for o in &about_machines {
+        let _ = b.life.sign(&o.id).await;
+    }
+    f.pass(&b, 90).await;
+    b = b.restart();
+    f.pass(&b, 90).await;
+    assert_eq!(changed(&b, now), Vec::<String>::new(), "{}", b.state());
+    assert_eq!((&kept(&b), &group(&b, &f), counts(&b)), (&things, &was, many));
+    assert!(asked(&b).is_empty(), "{:?}", asked(&b));
 }

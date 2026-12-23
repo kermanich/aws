@@ -2,6 +2,7 @@
 //! was sent at all. No retries: repeating is the core's decision.
 pub mod http;
 pub mod sign;
+pub mod x509;
 pub mod xml;
 
 use kermanich_proto::BoxFuture;
@@ -76,6 +77,17 @@ pub trait Transport: Send + Sync {
 pub fn host(service: &str, region: &str) -> (String, String) {
     match service {
         "iam" | "route53" => (format!("{service}.amazonaws.com"), "us-east-1".into()),
+        "ce" => ("ce.us-east-1.amazonaws.com".into(), "us-east-1".into()),
+        // Three regions answer for all of them (Billing user guide, "Price List Query API endpoints").
+        "pricing" => {
+            let near = match region.split('-').next() {
+                Some("eu" | "il" | "me" | "af") => "eu-central-1",
+                Some("ap") => "ap-south-1",
+                _ => "us-east-1",
+            };
+            (format!("api.pricing.{near}.amazonaws.com"), near.into())
+        }
+        // `rolesanywhere` as well: endpoints and quotas in the AWS General Reference.
         s => (format!("{s}.{region}.amazonaws.com"), region.into()),
     }
 }

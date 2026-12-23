@@ -130,6 +130,7 @@ pub fn definition(schema: &Json, extra: &Extra) -> Result<Definition, String> {
         about: sentence(schema["description"].as_str().unwrap_or_default()),
         spec,
         operations: operations.map(|(k, l)| (k.clone(), Operation { loss: l.clone(), since: 1 })).collect(),
+        gives: vec![],
         cloud: Some(Box::new(cloud)),
     })
 }

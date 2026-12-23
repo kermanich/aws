@@ -28,6 +28,8 @@ const READS: &[&str] = &[
     "kms DescribeKey",
     "kms ListKeyRotations",
     "tagging GetResources",
+    "pricing GetProducts",
+    "ce GetCostAndUsage",
     "s3 ListBucketVersions",
     "s3 ListMultipartUploads",
     "s3 GetBucketTagging",
@@ -125,6 +127,18 @@ impl Client {
         }
         Err(e)
     }
+    /// Sends what somebody else has signed, as it is. It only ever is the question who that was (`vouch.rs`).
+    pub(crate) async fn pass_on(
+        &self,
+        c: &InCloud,
+        service: &str,
+        host: String,
+        r: kermanich_aws_wire::Request,
+    ) -> Result<Response, CallError> {
+        let (place, api) = (c.place.clone(), service.to_owned());
+        (self.budget)(BudgetRequest::Take { place, api, calls: 1, urgency: c.urgency }).await;
+        self.transport.send(host, r).await
+    }
     pub async fn control(&self, c: &InCloud, action: &str, body: Json) -> Result<Json, CallError> {
         let target = format!("CloudApiService.{action}");
         let r = self
@@ -139,6 +153,16 @@ impl Client {
     pub async fn tagged(&self, c: &InCloud, body: Json) -> Result<Json, CallError> {
         let target = "ResourceGroupsTaggingAPI_20170126.GetResources";
         json(&self.call(c, "tagging", "GetResources", Body::Json { target, version: "1.1", body }).await?)
+    }
+    /// A page of the public price list.
+    pub async fn prices(&self, c: &InCloud, body: Json) -> Result<Json, CallError> {
+        let target = "AWSPriceListService.GetProducts";
+        json(&self.call(c, "pricing", "GetProducts", Body::Json { target, version: "1.1", body }).await?)
+    }
+    /// What the account has cost. AWS takes 0.01 dollars for each call.
+    pub async fn costs(&self, c: &InCloud, body: Json) -> Result<Json, CallError> {
+        let target = "AWSInsightsIndexService.GetCostAndUsage";
+        json(&self.call(c, "ce", "GetCostAndUsage", Body::Json { target, version: "1.1", body }).await?)
     }
     /// The password that RDS manages for a database.
     pub async fn secret(&self, c: &InCloud, arn: &str) -> Result<Json, CallError> {

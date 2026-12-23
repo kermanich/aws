@@ -55,10 +55,47 @@ pub(crate) fn fill(
 ) -> Result<(), Fail> {
     match kind {
         INSTANCE if new => {
+            let by = m.get("LaunchTemplate").cloned().unwrap_or_default();
+            let its = |t: &&Object| {
+                ["LaunchTemplateId", "LaunchTemplateName"]
+                    .iter()
+                    .any(|k| by[k].is_string() && by[k] == t.model[k])
+            };
+            let of = w.of(at, TEMPLATE).find(its).map(|t| t.model.clone()).unwrap_or_default();
+            if by.is_object() && of.is_null() {
+                return bad(
+                    "The specified launch template does not exist (InvalidLaunchTemplateName.NotFoundException)",
+                );
+            }
+            let named = text(m, "IamInstanceProfile");
+            let name = match named.as_str() {
+                "" => of["LaunchTemplateData"]["IamInstanceProfile"]["Name"].as_str(),
+                n => Some(n),
+            };
+            if let Some(n) = name {
+                let known = w.real("global", "AWS::IAM::InstanceProfile", n).map(|p| p.made + w.set.role_lag);
+                if known.is_none_or(|t| now < t) {
+                    let what = "Value for parameter iamInstanceProfile.name is invalid";
+                    return bad(format!("{what}. Invalid IAM Instance Profile name (InvalidParameterValue)"));
+                }
+            }
             or(m, "InstanceId", json!(format!("i-{}", crate::types::hex(&mut w.rng, 17))));
             // The subnet decides the zone (CreateSubnet, RunInstances).
             let subnet = text(m, "SubnetId");
             let zone = w.real(at, "AWS::EC2::Subnet", &subnet).map(|s| s.model["AvailabilityZone"].clone());
+            // An address of the subnet, and a public one where the subnet gives them ("IP addressing" in its guide).
+            let of = w.real(at, "AWS::EC2::Subnet", &subnet).map(|s| s.model.clone()).unwrap_or_default();
+            let first = of["CidrBlock"]
+                .as_str()
+                .and_then(|c| c.split('/').next()?.parse::<std::net::Ipv4Addr>().ok());
+            if let Some(f) = first {
+                let n =
+                    10 + w.of(at, INSTANCE).filter(|i| i.model["SubnetId"] == subnet.as_str()).count() as u32;
+                or(m, "PrivateIp", json!(std::net::Ipv4Addr::from_bits(f.to_bits() + n).to_string()));
+                if of["MapPublicIpOnLaunch"] == true {
+                    or(m, "PublicIp", json!(format!("198.51.100.{}", w.rng.u8(1..255))));
+                }
+            }
             if let Some(z) = zone.filter(|z| z.is_string()) {
                 or(m, "AvailabilityZone", z);
             }
@@ -75,6 +112,16 @@ pub(crate) fn fill(
             or(m, "LaunchTemplateId", json!(format!("lt-{}", crate::types::hex(&mut w.rng, 17))));
             or(m, "LatestVersionNumber", json!("1"));
             or(m, "DefaultVersionNumber", json!("1"));
+            Ok(())
+        }
+        // CreateLaunchTemplateVersion: a version is never changed, another data is the next one.
+        TEMPLATE => {
+            let old = w.real(at, TEMPLATE, &text(m, "LaunchTemplateId")).map(|o| o.model.clone());
+            let old = old.unwrap_or_default();
+            if m.get("LaunchTemplateData") != old.get("LaunchTemplateData") {
+                let last: u64 = old["LatestVersionNumber"].as_str().and_then(|n| n.parse().ok()).unwrap_or(1);
+                m.insert("LatestVersionNumber".into(), json!((last + 1).to_string()));
+            }
             Ok(())
         }
         _ => Ok(()),
@@ -236,8 +283,14 @@ pub(crate) fn due(w: &mut World, now: u64) {
 
 pub(crate) fn call(w: &mut World, c: &Call, log: &mut crate::Entry) -> Result<Answer, Fail> {
     let action = c.form.get("Action").cloned().unwrap_or_default();
-    iam::allow(w, c, &format!("ec2:{action}"), "UnauthorizedOperation")?;
     let id = c.form.get("InstanceId.1").cloned().unwrap_or_default();
+    let full = format!("ec2:{action}");
+    // Service Authorization Reference: a "Describe" knows no resource.
+    let ask = match action.starts_with("Describe") {
+        true => crate::policy::Ask::new(&full),
+        false => w.on_machine(&full, &c.region, INSTANCE, &id),
+    };
+    iam::allow_on(w, c, &ask, "UnauthorizedOperation")?;
     log.identifier.clone_from(&id);
     let none = || {
         let text = format!("The instance ID '{id}' does not exist");
@@ -268,7 +321,9 @@ pub(crate) fn call(w: &mut World, c: &Call, log: &mut crate::Entry) -> Result<An
                     o.model["VolumeId"].as_str().unwrap_or_default(),
                 )
             }));
-            let item = Xml::new("item").with([
+            let address = |name: &str, k: &str| m[k].as_str().map(|a| Xml::leaf(name, a));
+            let known = [address("privateIpAddress", "PrivateIp"), address("ipAddress", "PublicIp")];
+            let item = Xml::new("item").with(known.into_iter().flatten()).with([
                 Xml::leaf("instanceId", &id),
                 named("instanceState", word(m)),
                 Xml::new("placement").with([zone]),

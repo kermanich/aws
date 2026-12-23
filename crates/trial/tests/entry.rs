@@ -96,6 +96,56 @@ async fn a_balancer_follows_the_machines() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_machines_let_in_the_balancer_and_nobody_else() {
+    let b = Bench::new(Settings::default());
+    b.machine(1, NodeState::Ready, |_, _| {}).await;
+    let g = json!({"GroupDescription": "machines", "VpcId": b.vpc});
+    let machines = b.sim.make(REGION, GROUP, g).unwrap();
+    let text = |ports: &str| format!("{}    machines: [{machines}]\n", entry(&b, ports));
+    b.apply(&text("")).await;
+    b.ready(minutes(20)).await;
+    let rules = |b: &Bench| {
+        let of = |r: &kermanich_aws_sim::Object| {
+            assert_eq!(r.model["GroupId"], machines.as_str());
+            assert!(r.model["CidrIp"].is_null(), "{}", r.model);
+            (
+                r.model["FromPort"].as_i64().unwrap(),
+                r.model["SourceSecurityGroupId"].as_str().unwrap().to_owned(),
+            )
+        };
+        let mut all: Vec<_> = b.real(RULE).iter().map(of).collect();
+        all.sort();
+        all
+    };
+    let callers =
+        b.object("Entry/public").status.get("securityGroup").and_then(Value::as_text).unwrap().to_owned();
+    assert_eq!(rules(&b), [(80, callers.clone()), (443, callers.clone())]);
+    // Another port is another rule, and the old one goes.
+    b.apply(&text("  httpPort: 8080\n")).await;
+    b.until("the new rule", minutes(30), |b| rules(b) == [(443, callers.clone()), (8080, callers.clone())])
+        .await;
+    // The entry goes with its rules. The group is not ours.
+    b.life.apply(&b.empty(), TARGET).await.unwrap();
+    for _ in 0..40 {
+        for o in b.life.of(&b.id) {
+            let _ = b.life.permit(&o.label()).await;
+        }
+        tokio::time::sleep(minutes(1)).await;
+    }
+    assert!(b.real(RULE).is_empty() && b.real(BALANCER).is_empty(), "{}", b.state());
+    assert!(b.real(GROUP).iter().any(|g| g.id == machines));
+}
+
+/// `internal: true`: the balancer has no address in the internet.
+#[tokio::test(start_paused = true)]
+async fn an_internal_balancer_is_not_public() {
+    let b = Bench::new(Settings::default());
+    b.machine(1, NodeState::Ready, |_, _| {}).await;
+    b.apply(&(entry(&b, "") + "    internal: true\n")).await;
+    b.ready(minutes(40)).await;
+    assert_eq!(b.real(BALANCER)[0].model["Scheme"], json!("internal"));
+}
+#[tokio::test(start_paused = true)]
 async fn other_ports_other_callers_and_the_end() {
     let b = Bench::new(Settings { read_lag: 20_000, lose_answer: 0.02, ..Settings::default() });
     b.machine(1, NodeState::Ready, |_, _| {}).await;
@@ -148,6 +198,26 @@ async fn other_ports_other_callers_and_the_end() {
     for k in [BALANCER, TARGETS, LISTENER, GROUP] {
         assert!(b.real(k).is_empty(), "{k}");
     }
+}
+
+/// Its address is there and the machines are well, and still nobody gets through.
+#[tokio::test(start_paused = true)]
+async fn a_balancer_that_passes_nothing_on_says_so() {
+    let b = Bench::new(Settings::default());
+    b.machine(1, NodeState::Ready, |_, _| {}).await;
+    b.machine(2, NodeState::Ready, |_, _| {}).await;
+    b.apply(&entry(&b, "")).await;
+    let warning = |b: &Bench| {
+        let e = b.object("Entry/public");
+        e.status.get("warning").and_then(Value::as_text).unwrap_or_default().to_owned()
+    };
+    b.until("it has no listener yet", minutes(40), |b| warning(b).ends_with("so it passes nothing on")).await;
+    b.ready(minutes(40)).await;
+    b.until("and then it has", minutes(5), |b| warning(b).is_empty()).await;
+    // Somebody deletes them by hand. What nobody changes here is read once a day, and then they are made again.
+    let ids: Vec<String> = b.real(LISTENER).into_iter().map(|l| l.id).collect();
+    assert!(ids.len() == 2 && ids.iter().all(|i| b.sim.erase(REGION, LISTENER, i)));
+    b.until("they are back", minutes(30 * 60), |b| b.real(LISTENER).len() == 2).await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -42,7 +42,7 @@ pub fn encode(s: &str, keep_slash: bool) -> String {
 }
 
 /// What is signed: method, path, query, the named headers and the hash of the body.
-fn canonical(r: &Request, names: &[String], service: &str, body_hash: &str) -> String {
+pub(crate) fn canonical(r: &Request, names: &[String], service: &str, body_hash: &str) -> String {
     // S3 signs the path as it is sent, all others encode it once more.
     let path = if service == "s3" { r.path.clone() } else { encode(&r.path, true) };
     let mut query: Vec<(String, String)> =
@@ -74,6 +74,14 @@ fn signature(secret: &[u8], canonical: &str, time: &str, region: &str, service: 
     hex(&mac(&key, &text))
 }
 
+/// All headers, as they are signed.
+pub(crate) fn names(r: &Request) -> Vec<String> {
+    let mut names: Vec<String> = r.headers.iter().map(|(k, _)| k.to_lowercase()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Adds the date, the session token and `Authorization`. `Host` must be there already.
 pub fn sign(r: &mut Request, keys: &Keys, region: &str, service: &str, now_ms: u64) {
     let time = timestamp(now_ms);
@@ -85,9 +93,7 @@ pub fn sign(r: &mut Request, keys: &Keys, region: &str, service: &str, now_ms: u
     if !keys.session.is_empty() {
         r.headers.push(("x-amz-security-token".into(), String::from_utf8_lossy(keys.session).into()));
     }
-    let mut names: Vec<String> = r.headers.iter().map(|(k, _)| k.to_lowercase()).collect();
-    names.sort();
-    names.dedup();
+    let names = names(r);
     let sig = signature(keys.secret, &canonical(r, &names, service, &hash), &time, region, service);
     let scope = format!("{}/{region}/{service}/aws4_request", &time[..8]);
     let names = names.join(";");

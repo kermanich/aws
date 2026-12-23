@@ -948,6 +948,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kermanich-aws-access"
+version = "0.1.0"
+dependencies = [
+ "kermanich-aws-sim",
+ "kermanich-aws-types",
+ "kermanich-proto",
+ "kermanich-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kermanich-aws-broker"
 version = "0.1.0"
 dependencies = [
@@ -957,6 +969,8 @@ dependencies = [
  "kermanich-file",
  "kermanich-model",
  "kermanich-proto",
+ "rcgen",
+ "rustls",
  "serde_json",
  "tokio",
 ]
@@ -966,7 +980,6 @@ name = "kermanich-aws-empty"
 version = "0.1.0"
 dependencies = [
  "clap",
- "kermanich-aws-types",
  "kermanich-aws-wire",
  "kermanich-engine-aws",
  "kermanich-model",
@@ -990,9 +1003,11 @@ dependencies = [
  "kermanich-aws-types",
  "kermanich-aws-wire",
  "kermanich-proto",
+ "ring",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "x509-parser",
 ]
 
 [[package]]
@@ -1041,6 +1056,7 @@ dependencies = [
 name = "kermanich-aws-wire"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "hmac 0.12.1",
  "http-body-util",
@@ -1122,14 +1138,17 @@ dependencies = [
  "clap",
  "fastrand",
  "jiff",
+ "kermanich-aws-access",
  "kermanich-aws-broker",
  "kermanich-aws-sim",
  "kermanich-aws-types",
  "kermanich-aws-wire",
  "kermanich-conform",
+ "kermanich-file",
  "kermanich-model",
  "kermanich-proto",
  "kermanich-types",
+ "rcgen",
  "serde",
  "serde_json",
  "sha2 0.10.9",

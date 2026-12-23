@@ -97,6 +97,12 @@ fn control(aws: &Aws, what: &str, body: &[u8]) -> Json {
             Json::Array(all.iter().map(|e| json!({"at": e.at, "region": e.region, "api": e.api, "action": e.action, "who": e.who, "status": e.status, "kind": e.kind, "identifier": e.identifier})).collect())
         }
         "backups" => json!(aws.automated_backups()),
+        // As a person who applies a file of CloudFormation, or deletes the stack.
+        "stack" => match aws.apply_stack(&t("region"), &t("name"), &j["file"]) {
+            Ok(()) => json!({}),
+            Err(e) => json!({"error": e}),
+        },
+        "delete-stack" => json!({"done": aws.delete_stack(&t("name"))}),
         "files" => json!(aws.files(&t("bucket"))),
         "put" => {
             aws.put_file(&t("bucket"), &t("key"), t("body").as_bytes());

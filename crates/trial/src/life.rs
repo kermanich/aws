@@ -106,7 +106,7 @@ impl Machine {
         let w = self.world.clone();
         let clock = Arc::new(move || w.now());
         let engine = Aws::new(self.transport.clone(), clock.clone(), budget, self.most);
-        let broker = Broker { accounts: self.accounts.clone(), transport: self.transport.clone(), clock };
+        let broker = Broker::with_keys(self.accounts.clone(), self.transport.clone(), clock);
         let mut engines = Engines::default();
         builtin::install(&mut engines, &c);
         engines.add("aws", Arc::new(engine));
@@ -220,7 +220,7 @@ impl Life {
     /// Permits every step that waits for a person, and says which ones those were.
     /// Signs what the core shows, as `kermanich approve` does. The key is worth nothing outside this
     /// test: it is the same in every run, and no other installation knows it.
-    async fn sign(&self, id: &str) -> Result<(), String> {
+    pub async fn sign(&self, id: &str) -> Result<(), String> {
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
         if self.view().rows::<kermanich_control::db::ApproverRow>("").is_empty() {
             let a = Approver {

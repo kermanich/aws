@@ -1,90 +1,59 @@
 //! Who may do what: IAM policies of roles and users, STS, and the simulator of policies.
-//! Models: `sts/service/2011-06-15`, `iam/service/2010-05-08`. Conditions and resources in policies
-//! are not looked at; a statement counts for everything.
-use crate::{Answer, Call, Fail, HOUR, Key, Who, World, fail, types};
+//! Models: `sts/service/2011-06-15`, `iam/service/2010-05-08`. How a
+//! statement is read is in `policy.rs`.
+pub(crate) use crate::policy::document;
+use crate::{Answer, Call, Fail, HOUR, Key, Who, World, fail, policy, policy::Ask, types};
 use kermanich_aws_wire::{sign, xml::Xml};
 use serde_json::Value as Json;
 
 const STS: &str = "https://sts.amazonaws.com/doc/2011-06-15/";
 const IAM: &str = "https://iam.amazonaws.com/doc/2010-05-08/";
 
-/// `*` and `?` as in IAM, without regard to upper and lower case.
-fn fits(pattern: &str, s: &str) -> bool {
-    let (p, s) = (pattern.to_lowercase(), s.to_lowercase());
-    let (p, s) = (p.as_bytes(), s.as_bytes());
-    let (mut i, mut k, mut star) = (0, 0, None);
-    while k < s.len() {
-        if i < p.len() && (p[i] == b'?' || p[i] == s[k]) && p[i] != b'*' {
-            (i, k) = (i + 1, k + 1);
-        } else if i < p.len() && p[i] == b'*' {
-            star = Some((i, k));
-            i += 1;
-        } else if let Some((a, b)) = star {
-            (i, k) = (a + 1, b + 1);
-            star = Some((a, b + 1));
-        } else {
-            return false;
-        }
+/// A policy that a role names: one of the account, or one of the two of AWS that we use, of which the first is a
+/// rough copy.
+fn managed(w: &World, arn: &str) -> Json {
+    if let Some(o) = w.real("global", "AWS::IAM::ManagedPolicy", arn) {
+        return o.model["PolicyDocument"].clone();
     }
-    p[i..].iter().all(|c| *c == b'*')
-}
-fn many(j: &Json) -> Vec<String> {
-    match j {
-        Json::String(s) => vec![s.clone()],
-        Json::Array(a) => a.iter().filter_map(Json::as_str).map(str::to_owned).collect(),
-        _ => vec![],
-    }
-}
-/// Policies can be a text or the data itself.
-pub(crate) fn document(j: &Json) -> Json {
-    j.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| j.clone())
-}
-fn decide(policies: &[Json], action: &str) -> bool {
-    let mut allowed = false;
-    for p in policies {
-        let p = document(p);
-        let list = match &p["Statement"] {
-            Json::Array(a) => a.clone(),
-            s => vec![s.clone()],
-        };
-        for s in list {
-            let hit = if s["NotAction"].is_null() {
-                many(&s["Action"]).iter().any(|a| fits(a, action))
-            } else {
-                !many(&s["NotAction"]).iter().any(|a| fits(a, action))
-            };
-            match s["Effect"].as_str() {
-                Some("Deny") if hit => return false,
-                Some("Allow") if hit => allowed = true,
-                _ => {}
-            }
-        }
-    }
-    allowed
-}
-/// Policies of AWS that roles can name. Only the two that we use; the first is a rough copy.
-fn managed(arn: &str) -> Json {
     let verbs = ["*:Get*", "*:List*", "*:Describe*", "*:BatchGet*", "*:Lookup*", "tag:*"];
-    match arn.rsplit('/').next() {
+    match arn.strip_prefix("arn:aws:iam::aws:policy/") {
         Some("ReadOnlyAccess") => serde_json::json!({"Statement": [{"Effect": "Allow", "Action": verbs}]}),
         Some("AdministratorAccess") => serde_json::json!({"Statement": [{"Effect": "Allow", "Action": "*"}]}),
         _ => Json::Null,
     }
 }
-fn policies(w: &World, who: &Who) -> Vec<Json> {
+/// What the caller's own policies say, and the most that its boundary allows.
+fn policies(w: &World, who: &Who) -> (Vec<Json>, Option<Json>) {
     match who {
-        Who::User { policies, .. } => policies.clone(),
+        Who::User { policies, .. } => (policies.clone(), None),
         Who::Session { role, .. } => {
-            let Some(o) = w.real("global", "AWS::IAM::Role", role) else { return vec![] };
+            let Some(o) = w.real("global", types::ROLE, role) else { return (vec![], None) };
             let own =
                 o.model["Policies"].as_array().into_iter().flatten().map(|p| p["PolicyDocument"].clone());
             let named = o.model["ManagedPolicyArns"].as_array().into_iter().flatten();
-            own.chain(named.filter_map(Json::as_str).map(managed)).collect()
+            let all = own.chain(named.filter_map(Json::as_str).map(|a| managed(w, a))).collect();
+            (all, o.model["PermissionsBoundary"].as_str().map(|a| managed(w, a)))
         }
     }
 }
-pub(crate) fn may(w: &World, who: &Who, action: &str) -> bool {
-    decide(&policies(w, who), action)
+pub(crate) fn may_ask(w: &World, who: &Who, ask: &Ask) -> bool {
+    let (own, boundary) = policies(w, who);
+    policy::decide(&own, ask) && boundary.is_none_or(|b| policy::decide(&[b], ask))
+}
+/// Does the role trust this caller?
+pub(crate) fn trusted(role: &Json, kind: &str, callers: &[String], ask: &Ask) -> bool {
+    policy::trusts(&role["AssumeRolePolicyDocument"], kind, callers, ask)
+}
+/// How a trust policy can name the caller.
+fn callers(w: &World, who: &Who) -> Vec<String> {
+    let account = &w.set.account;
+    let own = match who {
+        Who::User { name, .. } => vec![format!("arn:aws:iam::{account}:user/{name}")],
+        Who::Session { role, .. } => {
+            vec![w.role_arn(role), format!("arn:aws:sts::{account}:{}", name(who))]
+        }
+    };
+    own.into_iter().chain([account.clone(), format!("arn:aws:iam::{account}:root")]).collect()
 }
 pub(crate) fn name(who: &Who) -> String {
     match who {
@@ -93,11 +62,17 @@ pub(crate) fn name(who: &Who) -> String {
     }
 }
 pub(crate) fn allow(w: &World, c: &Call, action: &str, code: &str) -> Result<(), Fail> {
-    if may(w, &c.who, action) {
+    allow_on(w, c, &Ask::new(action), code)
+}
+pub(crate) fn allow_on(w: &World, c: &Call, ask: &Ask, code: &str) -> Result<(), Fail> {
+    if may_ask(w, &c.who, ask) {
         return Ok(());
     }
-    let text = format!("User: {} is not authorized to perform: {action}", name(&c.who));
-    fail(if code == "AccessDeniedException" { 400 } else { 403 }, code, text)
+    fail(if code == "AccessDeniedException" { 400 } else { 403 }, code, refusal(&c.who, ask))
+}
+pub(crate) fn refusal(who: &Who, ask: &Ask) -> String {
+    let on = if ask.resource == "*" { String::new() } else { format!(" on resource: {}", ask.resource) };
+    format!("User: {} is not authorized to perform: {}{on}", name(who), ask.action)
 }
 /// Not more than 15 minutes off.
 pub(crate) fn fresh(time: &str, now: u64) -> bool {
@@ -107,15 +82,30 @@ pub(crate) fn fresh(time: &str, now: u64) -> bool {
     })
 }
 
+pub(crate) struct Lent {
+    pub id: String,
+    pub secret: String,
+    pub session: String,
+    pub expires: u64,
+    pub arn: String,
+}
+pub(crate) fn lent(w: &mut World, now: u64, role: &str, name: &str, seconds: u64) -> Lent {
+    let expires = now + seconds * 1000;
+    let mut text = |n: usize| -> String { (0..n).map(|_| w.rng.alphanumeric()).collect() };
+    let (id, secret, session) = (format!("ASIA{}", text(16).to_uppercase()), text(40), text(200));
+    let who = Who::Session { role: role.into(), name: name.into(), expires };
+    w.keys.insert(id.clone(), Key { secret: secret.clone(), session: session.clone(), who });
+    let arn = format!("arn:aws:sts::{}:assumed-role/{role}/{name}", w.set.account);
+    Lent { id, secret, session, expires, arn }
+}
+pub(crate) fn plain_session(s: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_+=,.@-".contains(c);
+    (2..=64).contains(&s.len()) && s.chars().all(plain)
+}
 fn lend(w: &mut World, c: &Call, role: &str) -> Vec<Xml> {
     let name = c.form.get("RoleSessionName").cloned().unwrap_or_default();
     let seconds = c.form.get("DurationSeconds").and_then(|s| s.parse().ok()).unwrap_or(3600u64);
-    let expires = c.now + seconds * 1000;
-    let mut text = |n: usize| -> String { (0..n).map(|_| w.rng.alphanumeric()).collect() };
-    let (id, secret, session) = (format!("ASIA{}", text(16).to_uppercase()), text(40), text(200));
-    let who = Who::Session { role: role.into(), name: name.clone(), expires };
-    w.keys.insert(id.clone(), Key { secret: secret.clone(), session: session.clone(), who });
-    let arn = format!("arn:aws:sts::{}:assumed-role/{role}/{name}", w.set.account);
+    let Lent { id, secret, session, expires, arn } = lent(w, c.now, role, &name, seconds);
     vec![
         Xml::new("AssumedRoleUser")
             .with([Xml::leaf("AssumedRoleId", format!("AROA:{name}")), Xml::leaf("Arn", arn)]),
@@ -139,9 +129,7 @@ pub(crate) fn sts(w: &mut World, c: &Call) -> Result<Answer, Fail> {
             Xml::leaf("Account", &w.set.account),
         ]),
         "AssumeRole" | "AssumeRoleWithWebIdentity" => {
-            let session = get("RoleSessionName");
-            let plain = |c: char| c.is_ascii_alphanumeric() || "_+=,.@-".contains(c);
-            if !(2..=64).contains(&session.len()) || !session.chars().all(plain) {
+            if !plain_session(&get("RoleSessionName")) {
                 return fail(
                     400,
                     "ValidationError",
@@ -150,11 +138,6 @@ pub(crate) fn sts(w: &mut World, c: &Call) -> Result<Answer, Fail> {
             }
             let seconds = get("DurationSeconds").parse::<u64>().unwrap_or(3600);
             let found = w.real("global", "AWS::IAM::Role", &role).map(|o| o.model.clone());
-            let trust = found
-                .as_ref()
-                .map(|m| document(&m["AssumeRolePolicyDocument"]))
-                .unwrap_or_default()
-                .to_string();
             let longest = found.as_ref().and_then(|m| m["MaxSessionDuration"].as_u64()).unwrap_or(3600);
             if !(900..=43200).contains(&seconds) || found.is_some() && seconds > longest {
                 return fail(
@@ -165,13 +148,23 @@ pub(crate) fn sts(w: &mut World, c: &Call) -> Result<Answer, Fail> {
             }
             let web = action == "AssumeRoleWithWebIdentity";
             // The token of the simulation says whose it is; its signature is not checked.
-            let trusted = if web {
-                trust.contains("sts:AssumeRoleWithWebIdentity")
+            let ok = if web {
+                let ask = Ask::new("sts:AssumeRoleWithWebIdentity");
+                let by = found.as_ref().map(|m| document(&m["AssumeRolePolicyDocument"])).unwrap_or_default();
+                let by: Vec<String> = by["Statement"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s["Principal"]["Federated"].as_str().map(str::to_owned))
+                    .collect();
+                found.as_ref().is_some_and(|m| trusted(m, "Federated", &by, &ask))
                     && get("WebIdentityToken").split('.').count() == 3
             } else {
-                trust.contains("\"sts:AssumeRole\"") && may(w, &c.who, "sts:AssumeRole")
+                let ask = Ask::new("sts:AssumeRole").on(get("RoleArn"));
+                found.as_ref().is_some_and(|m| trusted(m, "AWS", &callers(w, &c.who), &ask))
+                    && may_ask(w, &c.who, &ask)
             };
-            if !trusted {
+            if !ok {
                 return fail(
                     403,
                     "AccessDenied",
@@ -199,17 +192,31 @@ pub(crate) fn iam(w: &mut World, c: &Call) -> Result<Answer, Fail> {
                 return fail(404, "NoSuchEntity", format!("The role with name {role} cannot be found."));
             }
             let who = Who::Session { role, name: String::new(), expires: c.now + HOUR };
-            let names = c.form.iter().filter(|(k, _)| k.starts_with("ActionNames.member."));
-            let results: Vec<Xml> = names
-                .map(|(_, a)| {
-                    let d = if may(w, &who, a) { "allowed" } else { "implicitDeny" };
-                    Xml::new("member").with([
-                        Xml::leaf("EvalActionName", a),
-                        Xml::leaf("EvalResourceName", "*"),
+            let list = |k: &str| -> Vec<String> {
+                let begin = format!("{k}.member.");
+                c.form.iter().filter(|(n, _)| n.starts_with(&begin)).map(|(_, v)| v.clone()).collect()
+            };
+            let mut on = list("ResourceArns");
+            if on.is_empty() {
+                on.push("*".into());
+            }
+            let fact = |i: usize| {
+                let get = |k: &str| c.form.get(&format!("ContextEntries.member.{i}.{k}")).cloned();
+                Some((get("ContextKeyName")?, get("ContextKeyValues.member.1")?))
+            };
+            let facts: Vec<_> = (1..).map_while(fact).collect();
+            let mut results = Vec::new();
+            for a in list("ActionNames") {
+                for r in &on {
+                    let ask = Ask { action: &a, resource: r.clone(), facts: facts.clone() };
+                    let d = if may_ask(w, &who, &ask) { "allowed" } else { "implicitDeny" };
+                    results.push(Xml::new("member").with([
+                        Xml::leaf("EvalActionName", &a),
+                        Xml::leaf("EvalResourceName", r),
                         Xml::leaf("EvalDecision", d),
-                    ])
-                })
-                .collect();
+                    ]));
+                }
+            }
             let x = vec![Xml::new("EvaluationResults").with(results), Xml::leaf("IsTruncated", false)];
             Ok(Answer::Query(action, IAM, x))
         }
@@ -228,20 +235,5 @@ pub(crate) fn iam(w: &mut World, c: &Call) -> Result<Answer, Fail> {
             Ok(Answer::Query(action, IAM, vec![]))
         }
         a => fail(400, "InvalidAction", format!("the simulation has no iam:{a}")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn policies() {
-        let allow = json!({"Statement": {"Effect": "Allow", "Action": ["s3:Get*", "ec2:*"]}});
-        let deny = json!({"Statement": [{"Effect": "Deny", "Action": "s3:GetObject*"}]}).to_string();
-        let p = [allow, Json::String(deny)];
-        assert!(decide(&p, "s3:GetBucketTagging") && decide(&p, "EC2:RunInstances"));
-        assert!(!decide(&p, "s3:GetObjectVersion") && !decide(&p, "s3:PutObject") && !decide(&[], "a:b"));
-        assert!(fits("a*c?e", "abbcde") && !fits("a*c?e", "abce") && fits("*", ""));
     }
 }

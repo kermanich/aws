@@ -143,7 +143,7 @@ async fn an_import_of_many_things_is_split_into_files_that_can_be_read() {
     minutes(2).await;
     let life = t.machine.start();
     let (place, folder) = (t.machine.place.clone(), "targets/old".to_owned());
-    let ask = Request::Cloud(CloudRequest::Import { place, folder, kinds: vec![LOGS.into()] });
+    let ask = Request::Cloud(CloudRequest::Import { place, folder, kinds: vec![LOGS.into()], only: vec![] });
     let Reply::Cloud(CloudReply::Import(r)) = life.ask(ask).await.unwrap() else { panic!() };
     assert_eq!((r.imported.len(), r.not_empty.as_slice()), (1500, &[][..]));
     let logs: Vec<usize> = r.files.iter().filter(|f| f.0.contains("logs")).map(|f| f.1.len()).collect();

@@ -430,6 +430,17 @@ impl Aws {
                     after_seconds: 10,
                 };
             }
+            // The same for machines, whose template names the role: "Invalid IAM Instance Profile name".
+            if text.contains("Invalid IAM Instance Profile") || text.contains("has no associated IAM Roles") {
+                if p.subject.used.values().any(|u| p.subject.now < u.created + 300_000) {
+                    return Outcome::Working {
+                        why: "EC2 does not know the new role of the machines yet".into(),
+                        after_seconds: 10,
+                    };
+                }
+                // Somebody may have deleted it, and it is made again. So never for good.
+                return refuse(false);
+            }
             if code == "AlreadyExists" {
                 return match self.mine(p).await {
                     Ok(Some(h)) => Outcome::Done { handle: Some(h), reading: None },

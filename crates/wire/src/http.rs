@@ -21,8 +21,9 @@ const IDLE: Duration = Duration::from_secs(8);
 
 type Sender = SendRequest<Full<Bytes>>;
 pub struct Http {
-    /// Address of a simulation on this machine. `None`: the real AWS.
-    simulation: Option<(String, u16)>,
+    /// Plain text goes to this one address, whatever host is named. `None`: TLS to AWS.
+    plain: Option<(String, u16)>,
+    simulated: bool,
     tls: Option<tokio_rustls::TlsConnector>,
     idle: Mutex<HashMap<String, Vec<(Sender, Instant)>>>,
 }
@@ -44,7 +45,12 @@ impl Http {
             .map_err(|e| e.to_string())?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Ok(Http { simulation: None, tls: Some(Arc::new(config).into()), idle: Mutex::default() })
+        Ok(Http { plain: None, simulated: false, tls: Some(Arc::new(config).into()), idle: Mutex::default() })
+    }
+    /// Talks to the metadata service that each machine in AWS has, and to nothing else.
+    pub fn metadata() -> Http {
+        let plain = Some(("169.254.169.254".into(), 80));
+        Http { plain, simulated: false, tls: None, idle: Mutex::default() }
     }
     /// Talks to a simulation. Only an address of this machine counts as one, so a setting cannot
     /// make a real account look like a simulation.
@@ -58,12 +64,12 @@ impl Http {
         let (ip, port) = rest.rsplit_once(':').ok_or_else(bad)?;
         let local = ip.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|i| i.is_loopback());
         let port = port.parse().ok().filter(|_| local).ok_or_else(bad)?;
-        Ok(Http { simulation: Some((ip.into(), port)), tls: None, idle: Mutex::default() })
+        Ok(Http { plain: Some((ip.into(), port)), simulated: true, tls: None, idle: Mutex::default() })
     }
 
     async fn connect(&self, host: &str) -> Result<Sender, CallError> {
         let not = |e: &dyn std::fmt::Display| CallError::NotSent(format!("{host}: {e}"));
-        let (to, port) = self.simulation.clone().unwrap_or_else(|| (host.into(), 443));
+        let (to, port) = self.plain.clone().unwrap_or_else(|| (host.into(), 443));
         let tcp = tokio::time::timeout(CONNECT, TcpStream::connect((to.trim_matches(['[', ']']), port)))
             .await
             .map_err(|_| not(&"no connection within 10 s"))?
@@ -139,7 +145,7 @@ impl Transport for Http {
         })
     }
     fn is_simulation(&self) -> bool {
-        self.simulation.is_some()
+        self.simulated
     }
 }
 

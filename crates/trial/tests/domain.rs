@@ -159,7 +159,7 @@ async fn it_is_renewed_in_time_and_the_old_one_serves_until_then() {
         + "---\nkind: Route\nname: shop\nspec:\n  hosts: [shop.example.com, other.example.com]\n  to: Service/web\n";
     let text = text
         + "---\nkind: Service\nname: web\nspec:\n  ports: [{name: http, port: 80, to: http, protocol: http}]\n  pod:\n    containers:\n      main:\n        image: r.example/web@sha256:"
-        + &"0".repeat(64)
+        + &"1".repeat(64)
         + "\n        ports: {http: 8080}\n";
     w.b.apply(&text).await;
     let issued = |b: &Bench| {
@@ -263,4 +263,119 @@ async fn mistakes_are_found_in_the_plan() {
     }
     let e = w.b.life.plan(&w.b.files_with(&good, false), bench::TARGET).await.unwrap_err();
     assert!(e.contains("does not say in which account"), "{e}");
+}
+
+/// The whole way: the first machines from CloudFormation, then what a shop needs, its price before, and at the end
+/// nothing of it is left. Machines and their agents are played here.
+#[tokio::test(start_paused = true)]
+async fn from_an_empty_account_to_a_shop_and_back() {
+    use kermanich_proto::{
+        client::{Reply, Request},
+        cloud::{CloudReply, CloudRequest, Cost},
+        node::CoreAt,
+        tls::PublicKey,
+    };
+    const INSTANCE: &str = "AWS::EC2::Instance";
+    const STACK: &str = "kermanich-prod-start";
+    let w = world(90);
+    let b = &w.b;
+    let ask = async |r: CloudRequest| match b.life.ask(Request::Cloud(r)).await.unwrap() {
+        Reply::Cloud(r) => r,
+        x => panic!("{x:?}"),
+    };
+    let left = async || match ask(CloudRequest::Left { place: b.trial.machine.place.clone() }).await {
+        CloudReply::Left(l) => l.all,
+        x => panic!("{x:?}"),
+    };
+    let there = || -> std::collections::BTreeSet<(String, String)> {
+        b.sim.objects().into_iter().filter(|o| !o.by_aws).map(|o| (o.kind, o.id)).collect()
+    };
+    let empty = there();
+
+    // 1. A person applies the file of `kermanich cloud start aws`.
+    let file = include_str!("../../../../core/crates/cli/src/aws/start.yaml");
+    let file = kermanich_file::parse("start.yaml", file.as_bytes()).unwrap()[0].value.to_json().unwrap();
+    let given = json!({"Installation": "prod", "SshKey": "ssh-ed25519 AAAA", "SshFrom": "192.0.2.7/32"});
+    let out = b.sim.apply_stack_with(REGION, STACK, &file, &given).unwrap();
+    let subnets: Vec<&str> = out["Subnets"].split(' ').collect();
+    let first = there();
+    assert_eq!(b.real(INSTANCE).len(), 3);
+    assert_eq!(left().await, [], "the first machines are not ours to change");
+    let core = CoreAt { address: "10.80.0.10:14700".parse().unwrap(), key: PublicKey([200; 32]) };
+    b.life.engines.nodes.get().unwrap().set_cores(vec![core]);
+    for n in 1..=3 {
+        b.machine(n, NodeState::Ready, |_, _| {}).await;
+    }
+
+    // 2. What it would cost, before anything is made.
+    let (net, group) = (&out["Network"], &out["SecurityGroup"]);
+    let text = format!(
+        "kind: Entry\nname: public\nspec:\n  class: aws\n  aws:\n    vpc: {net}\n    subnets: [{}, {}]\n    machines: [{group}]\n---\n\
+         kind: Domain\nname: shop\nspec:\n  dnsName: shop.example.com\n  visibility: public\n  class: aws\n  to: Entry/public\n  \
+         aws: {{zone: {}}}\n{ACME}---\n\
+         kind: Bucket\nname: media\nspec:\n  class: aws\n---\n\
+         kind: AWS::RDS::DBSubnetGroup\nname: db\nspec:\n  DBSubnetGroupDescription: shop\n  SubnetIds: [{}, {}]\n---\n\
+         kind: AWS::RDS::DBInstance\nname: db\nspec:\n  Engine: postgres\n  DBInstanceClass: db.t4g.micro\n  AllocatedStorage: '20'\n  \
+         StorageType: gp3\n  MasterUsername: shop\n  ManageMasterUserPassword: true\n  DBSubnetGroupName: {{from: AWS::RDS::DBSubnetGroup/db}}\n---\n\
+         kind: NodeGroup\nname: web\nspec:\n  class: aws\n  machines: 2\n  aws:\n    type: t4g.small\n    image: ami-0123456789abcdef0\n    \
+         subnet: {}\n    securityGroups: [{group}]\n",
+        subnets[0], subnets[1], w.zone, subnets[0], subnets[1], subnets[2]
+    );
+    let price = CloudRequest::Price { files: b.files(&text), target: bench::TARGET.into() };
+    let CloudReply::Price(price) = ask(price).await else { panic!() };
+    let sum: u64 = price.after.iter().map(|p| if let Cost::Month(m) = p.cost { m } else { 0 }).sum();
+    assert!(price.now.is_empty() && (60_000_000..120_000_000).contains(&sum), "{sum} {:#?}", price.after);
+    assert_eq!(there(), first, "asking for a price makes nothing");
+
+    // 3. It is made. The two machines of the group join.
+    b.apply(&text).await;
+    let mut joined: Vec<String> = vec![];
+    let play = async |joined: &mut Vec<String>| {
+        for i in b.real(INSTANCE) {
+            let ours = i.model["SubnetId"] == subnets[2] && !first.contains(&(i.kind.clone(), i.id.clone()));
+            if ours && i.model["State"]["Name"] == "running" && !joined.contains(&i.id) {
+                joined.push(i.id.clone());
+                let (n, id) = (3 + joined.len() as u8, i.id.clone());
+                b.machine(n, NodeState::Ready, move |m, _| {
+                    m.labels.insert("group".into(), "web".into());
+                    m.labels.insert("ec2-instance".into(), id.clone());
+                    m.key = Some(PublicKey([n; 32]));
+                })
+                .await;
+            }
+        }
+    };
+    for _ in 0..90 {
+        play(&mut joined).await;
+        tokio::time::sleep(minutes(1)).await;
+    }
+    b.ready(minutes(30)).await;
+    assert_eq!(joined.len(), 2, "{}", b.state());
+    assert!(record(b, "shop.example.com").is_some() && row(b).good.is_some());
+    // Members and machines of the group stand behind the balancer.
+    let targets = &b.real("AWS::ElasticLoadBalancingV2::TargetGroup")[0].model["Targets"];
+    assert_eq!(targets.as_array().unwrap().len(), 5, "{targets}");
+    let all = left().await;
+    assert!(all.len() >= 10 && all.iter().all(|x| x.1.is_some()), "{all:#?}");
+
+    // 4. Everything goes, signed. The first machines are still there, and go with their file.
+    b.life.apply(&b.empty(), bench::TARGET).await.unwrap();
+    for _ in 0..240 {
+        for o in b.life.of(&b.id) {
+            b.life.permit(&o.label()).await.unwrap();
+        }
+        if b.life.of(&b.id).is_empty() {
+            break;
+        }
+        tokio::time::sleep(minutes(1)).await;
+    }
+    assert!(b.life.of(&b.id).is_empty(), "{}", b.state());
+    tokio::time::sleep(minutes(10)).await;
+    assert_eq!(left().await, []);
+    let more: Vec<_> = there().difference(&first).cloned().collect();
+    assert!(more.iter().all(|o| o.0.contains("Snapshot")), "{more:#?}");
+    assert!(first.is_subset(&there()), "nothing of the first machines was touched");
+    assert!(b.sim.delete_stack(STACK));
+    let more: Vec<_> = there().difference(&empty).cloned().collect();
+    assert!(more.iter().all(|o| o.0.contains("Snapshot")), "{more:#?}");
 }

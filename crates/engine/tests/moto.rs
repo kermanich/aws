@@ -103,7 +103,7 @@ async fn own_calls_against_moto() {
     std::fs::write(&file, "AKIATEST secret").unwrap();
     let a = Account { reader: "reader".into(), writer: "writer".into(), proof: Proof::Key(file.clone()) };
     let accounts = BTreeMap::from([("123456789012".to_owned(), a)]);
-    let broker = Broker { accounts, transport, clock: Arc::new(now) };
+    let broker = Broker::with_keys(accounts, transport, Arc::new(now));
     let lend = BrokerRequest::Lend { place: c.place.clone(), role: Role::Reader, reason: "read".into() };
     let Ok(BrokerReply::Credential(lent)) = broker.answer(lend).await else { panic!("no credential") };
     std::fs::remove_file(file).unwrap();
