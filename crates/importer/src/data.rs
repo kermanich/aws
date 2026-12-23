@@ -65,6 +65,11 @@ impl DataList {
         }
         Ok(out)
     }
+    pub fn has(&self, kind: &str) -> bool {
+        self.groups.iter().any(|g| g.types.contains_key(kind))
+    }
+    /// A type without an entry counts as holding data and as not reviewed. So a delete of one waits for a signature, and
+    /// in a real account it is only read.
     pub fn get(&self, kind: &str) -> Entry {
         for g in &self.groups {
             if let Some((data, why)) = g.types.get(kind) {

@@ -19,8 +19,11 @@ fn all_types_load_fast_and_small() {
     let list = DataList::parse("d", kermanich_aws_types::DATA_TYPES).unwrap();
     let b = build(&schemas(&default_schemas()).unwrap(), &list, "1", "s").unwrap();
     assert!(b.types >= 1955 && b.usable >= 1850, "{} {}", b.types, b.usable);
-    assert!(b.missing.is_empty(), "no entry in data-types.yaml: {:?}", b.missing);
-    assert!(b.read_only.len() <= 3, "{:?}", b.read_only);
+    // AWS adds types at any time, and the schemas are those of today. That may not stop anybody's change: `new` warns, and
+    // a release fails. What the product does with such a type: the next test.
+    println!("no entry in data-types.yaml: {:?}", b.missing);
+    let known: Vec<_> = b.read_only.iter().filter(|(k, _)| list.has(k)).collect();
+    assert!(known.len() <= 3, "{known:?}");
     let size = b.bytes.len();
     let (m0, t) = (memory_mib(), Instant::now());
     let p = Package::open(b.bytes).unwrap();
@@ -38,6 +41,65 @@ fn all_types_load_fast_and_small() {
     );
     assert!(open.as_secs_f64() + each.as_secs_f64() < if cfg!(debug_assertions) { 10.0 } else { 1.0 });
     assert!(size < 20 << 20);
+}
+
+/// AWS has a type that is not in our list yet. Here it is one that is known to hold nothing, without its line.
+#[test]
+fn a_type_that_nobody_has_looked_at_counts_as_holding_data() {
+    const NEW: &str = "AWS::EC2::VPC";
+    let text = kermanich_aws_types::DATA_TYPES;
+    let less: String =
+        text.lines().filter(|l| !l.contains(&format!(" {NEW}: "))).map(|l| format!("{l}\n")).collect();
+    let mut some = schemas(&default_schemas()).unwrap();
+    some.retain(|k, _| [NEW, "AWS::EC2::Subnet"].contains(&k.as_str()));
+    let holds = |text: &str| {
+        let b = build(&some, &DataList::parse("d", text).unwrap(), "1", "s").unwrap();
+        let d = get(&Package::open(b.bytes).unwrap(), NEW);
+        let c = d.cloud.unwrap();
+        (b.missing, d.holds_data, c.data, c.reviewed)
+    };
+    assert_eq!(holds(text), (vec![], false, HoldsData::No, true));
+    assert_eq!(holds(&less), (vec![NEW.to_owned()], true, HoldsData::Missing, false));
+
+    // The program says so, and only a release fails.
+    let dir = std::env::temp_dir().join(format!("kermanich-new-types-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, j) in some.values().enumerate() {
+        std::fs::write(dir.join(format!("{i}.json")), j.to_string()).unwrap();
+    }
+    std::fs::write(dir.join("less.yaml"), &less).unwrap();
+    std::fs::write(dir.join("all.yaml"), text).unwrap();
+    let run = |what: &[&str], list: &str, github: &str| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_kermanich-aws-types"))
+            .args(what)
+            .arg("--schemas")
+            .arg(&dir)
+            .arg("--data")
+            .arg(dir.join(list))
+            .env("GITHUB_ACTIONS", github)
+            .output()
+            .unwrap();
+        let text = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8(text).unwrap())
+    };
+    let to = dir.join("aws.types");
+    let (build, release) =
+        (["build", "--to", to.to_str().unwrap()], ["build", "--release", "--to", to.to_str().unwrap()]);
+    let (ok, said) = run(&["new"], "less.yaml", "");
+    assert!(ok && said.starts_with(&format!("not in data-types.yaml: {NEW}. ")), "{said}");
+    let (ok, said) = run(&["new"], "less.yaml", "true");
+    assert!(
+        ok && said.starts_with("::warning ") && said.contains(NEW) && said.lines().count() == 1,
+        "{said}"
+    );
+    let (ok, said) = run(&["new"], "all.yaml", "true");
+    assert!(ok && !said.contains("::warning"), "{said}");
+    assert!(run(&build, "less.yaml", "").0);
+    std::fs::remove_file(&to).unwrap();
+    let (ok, said) = run(&release, "less.yaml", "");
+    assert!(!ok && said.contains(NEW) && !to.exists(), "{said}");
+    assert!(run(&release, "all.yaml", "").0);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

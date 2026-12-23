@@ -42,3 +42,8 @@ jobs:
       - name: AWS's public description of its types, for the made-up AWS of the tests
         run: aws/schemas/fetch.sh
       - run: core/release/check.sh aws
+      # AWS adds types at any time. That fails no change: they count as holding data until they are in the list.
+      - name: A warning if AWS has types that are not in data-types.yaml
+        if: ${{ !cancelled() }}
+        working-directory: aws
+        run: cargo run --quiet --locked -p kermanich-aws-types -- new

@@ -34,6 +34,9 @@
 # cache-only types became `no` by the owner's decision. Each changed line names the page.
 # Third check of 2026-12-20: every remaining `no` was read again under the rule above. It could only make
 # the list stricter: a `yes` or `unsure` was taken as it is.
+# New types: AWS adds some every few weeks. `kermanich-aws-types new` names those that are missing here, and every run on
+# GitHub warns about them. Give each an entry, `unsure` if the documentation leaves a doubt. In a group that is reviewed
+# this breaks the seal, so put it into one that is not, or have the group reviewed again.
 # "not usable": Cloud Control cannot create them. They are listed so that nothing is missing.
 groups:
   - name: "unsure: Databases and caches"
@@ -413,6 +416,7 @@ groups:
       AWS::QuickSight::Topic: {data: unsure, why: "made by hand in the browser, or imported rows; the check says no: Topic is configuration; its datasets and instructions are in properties; the documentation does not settle it: Docs silent on recovery; topic instructions may exist only here"}
       AWS::RTBFabric::OutboundExternalLink: {data: unsure, why: "Facts do not say whether the public endpoint is reissued; the documentation does not settle it: Docs silent on whether the public endpoint is reissued"}
       AWS::RTBFabric::ResponderGateway: {data: unsure, why: "External endpoint address; survival after delete not stated; the documentation does not settle it: Page not retrieved; external endpoint survival unknown"}
+      AWS::ResilienceHubV2::ScoringConfiguration: {data: unsure, why: "one for a whole account or organisation; its settings are in the file, but it is not documented what a delete does to scores that were computed with them (docs: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-resiliencehubv2-scoringconfiguration.html)"}
       AWS::ResilienceHubV2::Service: {data: unsure, why: "derived: Assessment results and reports on delete not documented; cannot confirm (docs: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-resiliencehubv2-service.html)"}
       AWS::RoboMaker::RobotApplication: {data: unsure, why: "Sources point to uploaded code; facts do not say copies exist; the documentation does not settle it: Docs silent on uploaded source copies"}
       AWS::RoboMaker::RobotApplicationVersion: {data: unsure, why: "Code version storage not described; deletion effect unclear; the documentation does not settle it: Docs silent on version code storage and deletion effect"}
