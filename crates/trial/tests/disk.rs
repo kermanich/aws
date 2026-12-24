@@ -49,6 +49,8 @@ struct Fleet {
     made: Vec<String>,
     /// What each agent wrote down about a volume.
     notes: BTreeMap<(u8, Id), Noted>,
+    /// The last order that each agent has written down.
+    last: BTreeMap<(u8, Id), (u64, VolumeWant)>,
 }
 /// What an agent remembers of a disk.
 #[derive(Default)]
@@ -211,7 +213,16 @@ impl Fleet {
             }
             let mut new = r.clone();
             let want = order(&v, &r).expect("the machine of a volume has an order");
-            let d = disk(&r).unwrap_or_default();
+            // An older one comes too late. The answer is about the last one, with its number.
+            let last = self.last.entry((n, r.volume.clone())).or_insert((r.order, want.clone()));
+            if last.0 <= r.order {
+                *last = (r.order, want);
+            }
+            let (number, want) = last.clone();
+            let d = match &want {
+                VolumeWant::Attached { disk, .. } => disk.clone(),
+                _ => disk(&r).unwrap_or_default(),
+            };
             let at = b.sim.disk_at(REGION, &d);
             let real = b.real(DISK).into_iter().find(|o| o.id == d);
             let size = real.map(|o| o.model["Size"].as_u64().unwrap() << 30);
@@ -219,7 +230,23 @@ impl Fleet {
             let notes = self.notes.entry((n, r.volume.clone())).or_default();
             let used = self.mounted.contains(&(d, n));
             let said = answers(notes, &want, size, &mut self.made, used, false);
-            kermanich_control::builtin::volume::reported(&mut new, r.order, said, "");
+            match number > r.order {
+                true => {
+                    let s = VolumeState {
+                        volume: r.volume.clone(),
+                        revision: number,
+                        state: said,
+                        text: String::new(),
+                        encrypted: None,
+                        snapshots: None,
+                        trim: None,
+                        closed: None,
+                        copies: None,
+                    };
+                    kermanich_control::builtin::newer::answered(&mut new, &s);
+                }
+                false => kermanich_control::builtin::volume::reported(&mut new, r.order, said, ""),
+            }
             tx.put(new);
         }
         let _ = b.life.db.commit(tx).await; // A conflict: the next look.
@@ -412,6 +439,39 @@ async fn it_does_not_leave_the_machine_with_the_last_key() {
         b.drain(from, false).await;
     }
     assert_eq!((f.made.len(), b.real(DISK).len(), calls(&b, "StopInstances")), (1, 1, 0));
+}
+
+/// The core comes back from a backup: its row is an old one, and its machines have heard later orders since then.
+#[tokio::test(start_paused = true)]
+async fn after_a_restore_it_goes_on_above_the_number_of_the_machine() {
+    let b = Bench::new(Settings::default());
+    let mut f = Fleet::new(&b, &["a", "a"]).await;
+    b.apply(&both()).await;
+    f.until(&b, "the program runs", 20, |b, _| runs_on(b).is_some()).await;
+    let old = rows(&b)[0].clone();
+    let first = runs_on(&b).unwrap();
+    // To the other machine and back, so that both have heard later orders.
+    for _ in 0..2 {
+        let at = runs_on(&b).unwrap();
+        b.drain(at, true).await;
+        f.until(&b, "it runs elsewhere", 60, |b, _| runs_on(b).is_some_and(|n| n != at)).await;
+        b.drain(at, false).await;
+        f.pass(&b, 10).await;
+    }
+    assert_eq!(runs_on(&b), Some(first));
+    let machine = rows(&b)[0].order;
+    assert!(machine > old.order);
+    let mut tx = b.life.db.tx("test");
+    tx.put(VolumeRow { rev: rows(&b)[0].rev, state: None, ..old });
+    b.life.db.commit(tx).await.unwrap();
+    f.until(&b, "it is ready", 20, |b, _| rows(b)[0].order > machine && ready(&rows(b)[0])).await;
+    let order = rows(&b)[0].order;
+    f.pass(&b, 60).await;
+    assert_eq!((rows(&b)[0].order, runs_on(&b)), (order, Some(first)), "it does not count up for ever");
+    // And it can leave again, with a disk that nobody has made anew.
+    b.drain(first, true).await;
+    f.until(&b, "it runs elsewhere", 60, |b, _| runs_on(b).is_some_and(|n| n != first)).await;
+    assert_eq!(f.made.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

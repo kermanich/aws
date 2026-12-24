@@ -771,3 +771,67 @@ async fn a_correction_counts_only_when_it_worked() {
     assert_eq!(real(&t, &life, label).unwrap().model["DelaySeconds"].as_f64(), Some(3.0));
     assert_eq!(DriftRow::load(&life.view(), &o.id).corrected.len(), 1);
 }
+
+/// With the first role, a namespace needs a share for the account. The words then name the share, not `manage: true`.
+#[tokio::test(start_paused = true)]
+async fn without_a_share_nothing_is_changed_and_the_words_name_it() {
+    use kermanich_proto::cluster::{ClusterRequest, InUse, Role, Share, ShareOf};
+    let t = trial(31);
+    let life = t.machine.start();
+    let target = Target::new(&t, "  manage: true\n");
+    let ask = |q: ClusterRequest| {
+        let api = life.api.clone();
+        async move {
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            api.answer("root", Request::Cluster(q), &tx).await
+        }
+    };
+    let accounts = || async {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        match life.api.answer("root", Request::Cloud(CloudRequest::Status), &tx).await {
+            Ok(Reply::Cloud(CloudReply::Status(s))) => s.accounts,
+            r => panic!("{r:?}"),
+        }
+    };
+    target.apply(&life, &[("AWS::SQS::Queue/old", json!({"DelaySeconds": 3}))]).await;
+    life.settled(&target.id, HOUR).await.unwrap();
+    minutes(5).await;
+    assert!(accounts().await[0].missing.is_empty());
+
+    let give = |in_use: Option<InUse>| {
+        let (person, namespace, role) = ("ann".to_owned(), "/".to_owned(), Role::Owner);
+        match in_use {
+            Some(in_use) => ClusterRequest::GrantFirst { person, namespace, role, in_use },
+            None => ClusterRequest::Grant { person, namespace, role },
+        }
+    };
+    let f = ask(give(None)).await.unwrap_err();
+    let command = format!("kermanich share account {} /test --manage", target.account);
+    assert!(f.code == "WouldStop" && f.fix.contains(&command), "{f:?}");
+
+    // One that has to change and one that does not exist yet, and then the role takes the account away.
+    let both = [("AWS::SQS::Queue/old", json!({"DelaySeconds": 9})), ("AWS::SQS::Queue/new", json!({}))];
+    let before = writes(&t);
+    target.apply(&life, &both).await;
+    ask(give(Some(InUse::Lose))).await.unwrap();
+    minutes(20).await;
+    assert_eq!(writes(&t), before);
+    for l in ["AWS::SQS::Queue/old", "AWS::SQS::Queue/new"] {
+        let s = said(&life.object(l).unwrap(), "Ready");
+        assert!(
+            s.contains(&command) && !s.contains("manage: true") && !s.contains("into the files"),
+            "{l}: {s}"
+        );
+    }
+    let new = said(&life.object("AWS::SQS::Queue/new").unwrap(), "Ready");
+    assert!(new.contains("NoShare"), "{new}");
+    assert_eq!(accounts().await[0].missing, [command]);
+
+    let (of, name, namespace) = (ShareOf::Account, target.account.clone(), "/test".to_owned());
+    ask(ClusterRequest::Share(Share { of, name, namespace, manage: true })).await.unwrap();
+    // The docs promise minutes, and not the next daily look.
+    minutes(6).await;
+    life.settled(&target.id, HOUR).await.unwrap();
+    assert!(writes(&t) > before && accounts().await[0].missing.is_empty());
+    assert_eq!(real(&t, &life, "AWS::SQS::Queue/old").unwrap().model["DelaySeconds"].as_f64(), Some(9.0));
+}
