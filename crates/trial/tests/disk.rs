@@ -13,16 +13,24 @@ use kermanich_control::{
         entry::{BALANCER, LISTENER, TARGETS},
         volume::{ATTACHMENT, DISK, order},
     },
+    courier::Courier,
     db::{CopyRow, OpKind, OpRow, Tx, View, VolumeRow},
     nodes::{MachineRow, NodeState},
 };
 use kermanich_model::{Id, Loss, Object, State, Value};
+use kermanich_proto::tls::PublicKey;
 use kermanich_proto::{
+    BoxFuture, Fault,
+    cases::{self, Act, Agent},
     client::Request,
-    node::{EBS, ENCRYPTS, Phase, VolumeIs, VolumeWant},
+    node::{CoreAt, EBS, ENCRYPTS, Phase, VolumeIs, VolumeOrder, VolumeState, VolumeWant},
+    secrets,
 };
 use serde_json::{Value as Json, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
 
 const INSTANCE: &str = "AWS::EC2::Instance";
 const DATA: &str = "kind: Volume\nname: data\nspec:\n  class: aws\n  size: 10Gi\n";
@@ -39,6 +47,105 @@ struct Fleet {
     /// Disks with something on them.
     written: BTreeSet<String>,
     made: Vec<String>,
+    /// What each agent wrote down about a volume.
+    notes: BTreeMap<(u8, Id), Noted>,
+}
+/// What an agent remembers of a disk.
+#[derive(Default)]
+struct Noted {
+    /// It was complete here.
+    full: bool,
+    anew: Vec<Id>,
+}
+/// What the agent does with an order, as in `ebs.rs`. `kermanich_proto::cases` binds both. `size`: of the disk, if it is
+/// attached here. `made`: the disks with a file system.
+fn answers(
+    n: &mut Noted,
+    want: &VolumeWant,
+    size: Option<u64>,
+    made: &mut Vec<String>,
+    used: bool,
+    locked: bool,
+) -> VolumeIs {
+    let (d, bytes, first, anew) = match want {
+        VolumeWant::Released if used => return VolumeIs::Failed,
+        VolumeWant::Released => return VolumeIs::Released,
+        VolumeWant::Attached { disk, bytes, first, anew, .. } => (disk, *bytes, *first, anew),
+        x => panic!("an order that this agent does not know: {x:?}"),
+    };
+    let decided = anew.clone().filter(|a| first && !n.anew.contains(a));
+    if let (Some(a), false) = (&decided, used) {
+        n.anew.push(a.clone());
+        n.full = false;
+    }
+    if locked || size.is_none_or(|s| s < bytes + (16 << 20)) {
+        return VolumeIs::Failed;
+    }
+    if !made.contains(d) {
+        match first && !n.full && !used {
+            true => made.push(d.clone()),
+            false if used && decided.is_some() => return VolumeIs::Failed,
+            false => return VolumeIs::Missing,
+        }
+    }
+    n.full = true;
+    n.anew.extend(decided.filter(|a| !n.anew.contains(a)));
+    VolumeIs::Ready
+}
+/// One machine with one disk, for the table.
+struct Table {
+    notes: Noted,
+    order: VolumeOrder,
+    made: Vec<String>,
+    used: bool,
+    locked: bool,
+}
+impl Agent for Table {
+    fn act(&mut self, a: &Act) -> VolumeState {
+        match a {
+            Act::Hears(o) if o.revision >= self.order.revision => self.order = o.clone(),
+            // What it knows is what it wrote down.
+            Act::Hears(_) | Act::Restarts => {}
+            Act::Loses => self.made.clear(),
+            Act::LosesAndUpgrades => {
+                self.made.clear();
+                self.notes = Noted::default();
+            }
+            Act::Used(is) => self.used = *is,
+            Act::NoKey(no) => self.locked = *no,
+            Act::Full(_) => panic!("a disk of its own has no pool"),
+            Act::Comes(_) => panic!("a disk of EBS has no backup yet"),
+            Act::Returns => panic!("only a local disk comes back"),
+        }
+        let VolumeOrder { volume, revision, want, .. } = self.order.clone();
+        let state = answers(&mut self.notes, &want, Some(1 << 30), &mut self.made, self.used, self.locked);
+        let text = String::new();
+        VolumeState {
+            volume,
+            revision,
+            state,
+            text,
+            encrypted: None,
+            snapshots: None,
+            trim: None,
+            closed: None,
+            copies: None,
+        }
+    }
+}
+#[test]
+fn answers_as_a_real_agent() {
+    let order =
+        VolumeOrder { volume: Bench::node(1), revision: 0, want: VolumeWant::Released, closed_for: None };
+    let new = |_: &str| Table {
+        notes: Noted::default(),
+        order: order.clone(),
+        made: vec![],
+        used: false,
+        locked: false,
+    };
+    let wrong = cases::run(cases::disks(), new);
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 impl Fleet {
     async fn new(b: &Bench, zones: &[&str]) -> Fleet {
@@ -51,6 +158,7 @@ impl Fleet {
             b.machine(n, NodeState::Ready, |m, h| {
                 m.labels.insert("zone".into(), zone.clone());
                 m.labels.insert("ec2-instance".into(), id.clone());
+                m.key = Some(PublicKey([n; 32]));
                 h.features = [EBS, ENCRYPTS].map(String::from).to_vec();
             })
             .await;
@@ -102,29 +210,15 @@ impl Fleet {
                 continue;
             }
             let mut new = r.clone();
-            let said = match order(&v, &r) {
-                Some(VolumeWant::Released) => {
-                    let d = disk(&r).unwrap_or_default();
-                    if self.mounted.contains(&(d, n)) { VolumeIs::Failed } else { VolumeIs::Released }
-                }
-                Some(VolumeWant::Attached { disk: d, first, bytes, .. }) => {
-                    let at = b.sim.disk_at(REGION, &d);
-                    let real = b.real(DISK).into_iter().find(|o| o.id == d);
-                    let size = real.map_or(0, |o| o.model["Size"].as_u64().unwrap() << 30);
-                    match () {
-                        () if at.as_ref() != Some(&self.instances[&n]) || size < bytes + (16 << 20) => {
-                            VolumeIs::Failed
-                        }
-                        () if self.made.contains(&d) => VolumeIs::Ready,
-                        () if first => {
-                            self.made.push(d);
-                            VolumeIs::Ready
-                        }
-                        () => VolumeIs::Missing,
-                    }
-                }
-                x => panic!("an order that this agent does not know: {x:?}"),
-            };
+            let want = order(&v, &r).expect("the machine of a volume has an order");
+            let d = disk(&r).unwrap_or_default();
+            let at = b.sim.disk_at(REGION, &d);
+            let real = b.real(DISK).into_iter().find(|o| o.id == d);
+            let size = real.map(|o| o.model["Size"].as_u64().unwrap() << 30);
+            let size = size.filter(|_| at.as_ref() == Some(&self.instances[&n]));
+            let notes = self.notes.entry((n, r.volume.clone())).or_default();
+            let used = self.mounted.contains(&(d, n));
+            let said = answers(notes, &want, size, &mut self.made, used, false);
             kermanich_control::builtin::volume::reported(&mut new, r.order, said, "");
             tx.put(new);
         }
@@ -164,6 +258,15 @@ impl Fleet {
     async fn lose(&mut self, b: &Bench, n: u8) {
         self.deaf.insert(n);
         b.machine(n, NodeState::Lost, |_, _| ()).await;
+    }
+    /// It is heard again. The core forgets that a person called it dead only when it reports with another boot
+    /// (`nodes::admit`), and then nothing is mounted there any more.
+    async fn back(&mut self, b: &Bench, n: u8) {
+        if b.life.view().row::<MachineRow>(Bench::node(n).as_str()).is_some_and(|m| m.dead.is_some()) {
+            self.mounted.retain(|m| m.1 != n);
+        }
+        self.deaf.remove(&n);
+        b.machine(n, NodeState::Ready, |m, _| (m.dead, m.drain) = (None, None)).await;
     }
     /// What `kermanich node confirm-dead` writes.
     async fn confirm_dead(&self, b: &Bench, n: u8) {
@@ -263,6 +366,52 @@ async fn it_follows_its_program_when_a_machine_is_emptied() {
     }
     assert_eq!((f.made.len(), b.real(DISK).len(), calls(&b, "StopInstances")), (1, 1, 0));
     assert!(asked(&b).is_empty(), "a move that hurts nobody needs no signature: {:?}", asked(&b));
+}
+
+/// What the secret store says about the key of the disk. `None`: it does not answer.
+struct Store(Mutex<Option<bool>>);
+impl Courier for Store {
+    fn ask(&self, q: secrets::Request) -> BoxFuture<'_, Result<secrets::Reply, Fault>> {
+        let has = *self.0.lock().unwrap();
+        Box::pin(async move {
+            match (q, has) {
+                (secrets::Request::Exists { .. }, Some(is)) => Ok(secrets::Reply::Exists(is)),
+                (secrets::Request::Exists { .. }, None) => Err(Fault::new("NoCourier", "it does not answer")),
+                _ => Ok(secrets::Reply::Ok),
+            }
+        })
+    }
+}
+/// A machine throws the key away with the disk. If the secret store has lost it, the last one would go.
+#[tokio::test(start_paused = true)]
+async fn it_does_not_leave_the_machine_with_the_last_key() {
+    let mut b = Bench::new(Settings::default());
+    let store = Arc::new(Store(Mutex::new(Some(true))));
+    b.trial.machine.courier = store.clone();
+    let b = b.restart();
+    let mut f = Fleet::new(&b, &["a", "a"]).await;
+    b.apply(&both()).await;
+    f.until(&b, "the program runs", 20, |b, _| runs_on(b).is_some()).await;
+    for (says, code) in [(Some(false), "KeyOnlyThere"), (None, "CannotTell")] {
+        let (from, real) = (runs_on(&b).unwrap(), rows(&b)[0].clone());
+        *store.0.lock().unwrap() = says;
+        b.drain(from, true).await;
+        f.pass(&b, 60).await;
+        let r = &rows(&b)[0];
+        assert!(r.node == real.node && !r.cloud.as_ref().unwrap().released, "{r:?}");
+        assert_eq!(b.sim.disk_at(REGION, &disk(&real).unwrap()), Some(f.instances[&from].clone()));
+        let c = b.object("Volume/data").conditions;
+        assert!(c.iter().any(|c| c.reason == code && c.text.contains("node undrain")), "{c:?}");
+        // The program can run there again, and with the key the disk goes like any other.
+        b.drain(from, false).await;
+        f.until(&b, "it is back", 20, |b, _| runs_on(b) == Some(from)).await;
+        b.drain(from, true).await;
+        f.pass(&b, 10).await;
+        *store.0.lock().unwrap() = Some(true);
+        f.until(&b, "it runs elsewhere", 30, |b, _| runs_on(b).is_some_and(|n| n != from)).await;
+        b.drain(from, false).await;
+    }
+    assert_eq!((f.made.len(), b.real(DISK).len(), calls(&b, "StopInstances")), (1, 1, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -427,6 +576,52 @@ async fn a_blank_disk_is_never_taken_for_the_old_one() {
     assert_eq!(f.made, [old], "nobody made a new file system");
 }
 
+/// The answer of a person puts one empty file system on a disk, also if the core never hears that it is there.
+#[tokio::test(start_paused = true)]
+async fn a_blank_disk_is_filled_once_for_one_answer() {
+    let b = Bench::new(Settings::default());
+    let mut f = Fleet::new(&b, &["a"]).await;
+    b.apply(&both()).await;
+    f.until(&b, "the program runs", 20, |b, _| runs_on(b).is_some()).await;
+    let disk = b.real(DISK)[0].id.clone();
+    let asked = |b: &Bench| {
+        let all = b.life.view().rows::<OpRow>("");
+        all.into_iter()
+            .find(|o| matches!(&o.kind, OpKind::Question { code, answer: None, .. } if code == "DataMissing"))
+    };
+    let begin = async |b: &Bench| {
+        let answer = Request::Answer { question: asked(b).unwrap().id, choice: "create-empty".into() };
+        b.life.ask(answer).await.unwrap();
+    };
+    // Something has wiped it. The agent sees that with the next order.
+    let wiped = |f: &mut Fleet| (f.made.clear(), f.written.clear());
+    wiped(&mut f);
+    b.apply(&both().replace("10Gi", "20Gi")).await;
+    f.until(&b, "a question", 60, |b, _| asked(b).is_some()).await;
+    f.pass(&b, 30).await;
+    assert!(f.made.is_empty());
+    begin(&b).await;
+    f.until(&b, "an empty file system", 20, |b, f| f.made == [disk.clone()] && ready(&rows(b)[0])).await;
+    // The core never heard of it, and it is wiped again. AWS allows the next change of the size after six hours.
+    let mut r = rows(&b).remove(0);
+    let VolumeWant::Attached { first, anew, .. } = &mut r.want else { panic!() };
+    let one = anew.clone().unwrap();
+    assert!(!std::mem::replace(first, true));
+    let mut tx = b.life.db.tx("test");
+    tx.put(r);
+    b.life.db.commit(tx).await.unwrap();
+    wiped(&mut f);
+    f.pass(&b, 7 * 60).await;
+    b.apply(&both().replace("10Gi", "30Gi")).await;
+    f.until(&b, "a question again", 60, |b, _| asked(b).is_some()).await;
+    f.pass(&b, 30).await;
+    assert!(f.made.is_empty(), "{:?}", f.made);
+    begin(&b).await;
+    f.until(&b, "another empty one", 20, |b, f| f.made == [disk.clone()] && ready(&rows(b)[0])).await;
+    let VolumeWant::Attached { anew, .. } = &rows(&b)[0].want else { panic!() };
+    assert!(anew.as_ref().is_some_and(|a| *a != one));
+}
+
 #[tokio::test(start_paused = true)]
 async fn mistakes_are_found_in_the_plan() {
     let b = Bench::new(Settings::default());
@@ -449,11 +644,66 @@ async fn mistakes_are_found_in_the_plan() {
 #[tokio::test(start_paused = true)]
 async fn without_labels_nothing_is_made() {
     let b = Bench::new(Settings::default());
-    b.machine(1, NodeState::Ready, |_, h| h.features = [EBS, ENCRYPTS].map(String::from).to_vec()).await;
+    b.machine(1, NodeState::Ready, |m, h| {
+        m.key = Some(PublicKey([1; 32]));
+        h.features = [EBS, ENCRYPTS].map(String::from).to_vec();
+    })
+    .await;
     b.apply(DATA).await;
     b.until("it says what is missing", minutes(5), |b| b.state().contains("has no label ec2-instance")).await;
     assert!(b.real(DISK).is_empty() && b.life.view().rows::<MachineRow>("").len() == 1);
     let _ = (Value::Null, Json::Null);
+}
+
+/// Three machines, and each hosts the core, as `start.yaml` makes them. The role may not touch them, so a label by hand
+/// would only lead to a refusal for ever.
+#[tokio::test(start_paused = true)]
+async fn machines_with_the_core_never_get_a_disk() {
+    let b = Bench::new(Settings::default());
+    let mut f = Fleet::new(&b, &["a", "b", "c"]).await;
+    let at = |n: u8| CoreAt {
+        address: format!("10.0.1.{n}:14610").parse().unwrap(),
+        key: PublicKey([200 + n; 32]),
+    };
+    b.life.engines.nodes.get().unwrap().set_cores((1..=3).map(at).collect());
+    let never = "machines with the core of kermanich never get one (m1, m2, m3)";
+
+    let notes = b.plan(&both()).await.unwrap().notes;
+    let said: Vec<&String> = notes.iter().filter(|n| n.contains(never)).collect();
+    assert_eq!(said.len(), 1, "{notes:#?}");
+    assert!(said[0].starts_with("Volume/data: ") && said[0].contains("NodeGroup"), "{said:?}");
+    assert!(!said[0].contains("label"), "a label would not help: {said:?}");
+    let group = "kind: NodeGroup\nname: web\nspec:\n  class: aws\n  machines: 1\n  aws:\n    type: t4g.small\n    image: ami-0123456789abcdef0\n";
+    let group = format!("{group}    subnet: {}\n---\n{}", b.subnets[0], both());
+    let notes = b.plan(&group).await.unwrap().notes;
+    assert!(!notes.iter().any(|n| n.contains(never)), "its machines are on their way: {notes:#?}");
+
+    b.apply(&both()).await;
+    b.until("it says so", minutes(5), |b| b.state().contains(never)).await;
+    f.pass(&b, 60).await;
+    let c = b.object("Volume/data").condition("Ready").cloned().unwrap();
+    assert!(c.text.contains(never) && c.fix.contains("NodeGroup"), "{c:?}");
+    assert!(
+        b.real(DISK).is_empty() && b.real(ATTACHMENT).is_empty(),
+        "a disk that nobody can use costs money"
+    );
+
+    // A machine without the core comes, and it goes on by itself.
+    let zone = format!("{REGION}b");
+    let id = b.sim.make(REGION, INSTANCE, json!({"AvailabilityZone": zone})).unwrap();
+    f.instances.insert(4, id.clone());
+    b.machine(4, NodeState::Ready, |m, h| {
+        m.labels.insert("zone".into(), zone.clone());
+        m.labels.insert("ec2-instance".into(), id.clone());
+        m.key = Some(PublicKey([4; 32]));
+        h.features = [EBS, ENCRYPTS].map(String::from).to_vec();
+    })
+    .await;
+    f.until(&b, "the program runs there", 60, |b, _| runs_on(b) == Some(4)).await;
+    b.drain(4, true).await;
+    f.pass(&b, 60).await;
+    let there = |r: &kermanich_aws_sim::Object| r.model["InstanceId"] == json!(f.instances[&4]);
+    assert!(b.real(ATTACHMENT).iter().all(there), "it goes to a machine with the core\n{}", b.state());
 }
 
 /// Machines are emptied, fall silent, are switched off and come back in any order, while answers get lost
@@ -499,8 +749,7 @@ async fn whatever_happens_only_one_machine_writes() {
             for (n, id) in f.instances.clone() {
                 if ["stopped", "running"].contains(&b.sim.machine_state(REGION, &id).as_str()) {
                     b.sim.machine(REGION, &id, "running");
-                    f.deaf.remove(&n);
-                    b.machine(n, NodeState::Ready, |m, _| (m.dead, m.drain) = (None, None)).await;
+                    f.back(&b, n).await;
                 }
             }
             f.pass(&b, rng.u64(1..15)).await;
@@ -508,8 +757,7 @@ async fn whatever_happens_only_one_machine_writes() {
     }
     for (n, id) in f.instances.clone() {
         b.sim.machine(REGION, &id, "running");
-        f.deaf.remove(&n);
-        b.machine(n, NodeState::Ready, |m, _| (m.dead, m.drain) = (None, None)).await;
+        f.back(&b, n).await;
     }
     f.until(&b, "it runs in the end", 120, |b, _| runs_on(b).is_some()).await;
     assert_eq!((f.made.len(), b.real(DISK).len()), (1, 1));
@@ -668,6 +916,79 @@ async fn a_delete_that_waits_changes_nothing() {
     println!("signed: {signed:#?}");
     assert!(b.life.of(&b.id).is_empty(), "{}", b.state());
     assert_eq!((counts(&b), group(&b, &f).len()), ([0; 7], 0));
+}
+
+/// A person signs that the objects go, and nobody signs for their parts: disk, bucket, balancer and machines ask for
+/// themselves. Then the files come back. Whatever still waited is the same as before and wanted, in the write that
+/// brings its object back, and no question is left that would delete a part of something that is wanted.
+#[tokio::test(start_paused = true)]
+async fn parts_that_wait_come_back_with_their_object() {
+    let mut b = Bench::new(Settings { read_lag: 20_000, ..Settings::default() });
+    let mut f = Fleet::new(&b, &["a", "a"]).await;
+    // The disk asks for itself only when its time in the trash is over.
+    let all = one_of_each(&b).replace("size: 10Gi\n", "size: 10Gi\n  keepAfterDelete: 1h\n");
+    b.apply(&all).await;
+    all_of_it_works(&b, &mut f).await;
+    let (alias, was, things, many) = (name(&b).unwrap(), group(&b, &f), kept(&b), counts(&b));
+
+    b.life.apply(&b.empty(), TARGET).await.unwrap();
+    let is_part = |b: &Bench, o: &OpRow| b.life.view().object(&o.object).is_some_and(|o| o.owner.is_some());
+    let parts = |b: &Bench| -> BTreeSet<String> {
+        asked(b).iter().filter(|o| is_part(b, o)).map(|o| o.label.split('/').next().unwrap().into()).collect()
+    };
+    let each: BTreeSet<String> = [DISK, BUCKET, BALANCER, INSTANCE].map(String::from).into();
+    // Others ask only when too much goes within an hour, which depends on the order. These are signed as well.
+    let stays = |o: &OpRow| each.iter().any(|k| o.label.starts_with(&format!("{k}/")));
+    let mut calm = 0;
+    for _ in 0..5 * 60 {
+        for o in asked(&b).iter().filter(|o| !stays(o)) {
+            b.life.sign(&o.id).await.unwrap();
+        }
+        f.pass(&b, 1).await;
+        calm = if parts(&b) == each && asked(&b).iter().all(stays) { calm + 1 } else { 0 };
+        if calm == 10 {
+            break;
+        }
+    }
+    b = b.restart();
+    f.pass(&b, 10).await;
+    let written = || b.life.db.view().revision();
+    let before = written();
+    f.pass(&b, 10).await;
+    assert_eq!(written() - before, 0, "whoever waits for a signature writes nothing");
+    let open = asked(&b);
+    assert!(open.iter().all(|o| is_part(&b, o)), "{open:?}");
+    assert_eq!(parts(&b), each, "{open:?}\n{}", b.state());
+    assert_eq!(open.iter().filter(|o| o.label.starts_with(INSTANCE)).count(), 2);
+    assert_eq!((&kept(&b), &group(&b, &f)), (&things, &was), "nobody signed for these");
+
+    // This looks right after the write, before the controllers of the objects had a turn.
+    b.apply(&all).await;
+    let same = |b: &Bench| {
+        for o in &open {
+            let is = b.object(&o.label);
+            assert_eq!((&is.id, is.state), (&o.object, State::Wanted), "{}\n{}", o.label, b.state());
+        }
+        assert!(asked(b).is_empty(), "{:?}\n{}", asked(b), b.state());
+    };
+    same(&b);
+    f.until(&b, "the program runs", 60, |b, _| runs_on(b).is_some()).await;
+    f.until(&b, "the name is back", 60, |b, _| name(b).is_some() && behind(b) == addresses(&[1, 2])).await;
+    f.pass(&b, 20).await;
+    same(&b);
+    assert_eq!((&kept(&b), &group(&b, &f), counts(&b), f.made.len()), (&things, &was, many, 1));
+    assert_eq!(name(&b).unwrap()["DNSName"], alias["DNSName"]);
+
+    // Somebody signs the old questions after all, from an open page.
+    let now = b.trial.machine.world.now();
+    for o in &open {
+        assert!(b.life.sign(&o.id).await.is_err(), "{} was still there to sign", o.label);
+    }
+    f.pass(&b, 20).await;
+    b = b.restart();
+    f.pass(&b, 20).await;
+    assert_eq!(changed(&b, now), Vec::<String>::new(), "{}", b.state());
+    same(&b);
 }
 
 /// Those that an older version ended without ever asking, by ID.

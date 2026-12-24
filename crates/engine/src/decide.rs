@@ -1002,6 +1002,7 @@ mod tests {
             now,
             cloud: None,
             machine: None,
+            copied_from: None,
         }
     }
     const HANDLE: &str = "123456789012/eu-central-1/vol-0a|i-0b";

@@ -72,6 +72,7 @@ fn perform(c: &InCloud, o: &Object, id: &str, request: Json) -> Perform {
             now: now(),
             cloud: Some(c.clone()),
             machine: None,
+            copied_from: None,
         },
         call: Call {
             step: "x".into(),

@@ -21,11 +21,23 @@ const FOLLOW: Duration = Duration::from_secs(40);
 /// After this time a list shows everything that was made.
 const SHOWN_MS: u64 = 300_000;
 
+/// What helps against a refusal. The policy of the writer lets it touch marked machines only, so a machine without the
+/// mark looks like a missing right.
+fn advice(text: &str) -> &'static str {
+    let disk = ["ec2:AttachVolume", "ec2:DetachVolume"].iter().any(|a| text.contains(a));
+    if disk && text.contains(":instance/") {
+        return "look at the tags of this machine in EC2. The role may touch only machines with the tag \
+                `kermanich:installation` and the name of this installation, and none with the tag `kermanich:start`. \
+                Machines of a NodeGroup are right by themselves. If the tags are right, the role lacks this right: \
+                `kermanich doctor aws` prints a policy";
+    }
+    "give the role this right. `kermanich doctor aws` prints a policy with all that are missing"
+}
 pub fn fault(e: &CallError) -> Fault {
     if denied(e) {
-        return Fault::new("AccessDenied", e.to_string()).fix(
-            "give the role this right. `kermanich doctor aws` prints a policy with all that are missing",
-        );
+        let text = e.to_string();
+        let fix = advice(&text);
+        return Fault::new("AccessDenied", text).fix(fix);
     }
     Fault::new(if throttled(e) { "Throttled" } else { "CallFailed" }, e.to_string())
 }
@@ -410,11 +422,7 @@ impl Aws {
         }
         let refuse = |permanent| {
             let f = Fault::new(if code.is_empty() { "Failed" } else { code }, text);
-            let f = if code == "AccessDenied" {
-                f.fix("give the role this right. `kermanich doctor aws` prints a policy with all that are missing")
-            } else {
-                f
-            };
+            let f = if code == "AccessDenied" { f.fix(advice(text)) } else { f };
             Outcome::Refused { fault: f, permanent }
         };
         if action == "DeleteResource" && code == "NotFound" {
@@ -917,4 +925,20 @@ pub fn fitting(fresh: &str, max: usize, rule: Compare, end: &str) -> String {
 /// replacement goes, the object stands for the new one already.
 fn still(p: &Perform) -> Option<String> {
     p.call.target.clone().filter(|t| Some(t) == p.subject.handle.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_machine_without_the_mark_is_not_called_a_missing_right() {
+        let on = |action: &str, what: &str| {
+            let arn = format!("arn:aws:ec2:eu-central-1:123456789012:{what}");
+            super::advice(&format!("User: x is not authorized to perform: {action} on resource: {arn}"))
+        };
+        assert!(on("ec2:AttachVolume", "instance/i-1").contains("kermanich:installation"));
+        assert!(on("ec2:DetachVolume", "instance/i-1").contains("kermanich:installation"));
+        for (action, what) in [("ec2:AttachVolume", "volume/vol-1"), ("ec2:RunInstances", "instance/*")] {
+            assert!(on(action, what).starts_with("give the role this right"), "{action} {what}");
+        }
+    }
 }

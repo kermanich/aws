@@ -945,6 +945,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -1075,6 +1076,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "kermanich-backup"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "hpke",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "kermanich-file",
+ "kermanich-gate",
+ "kermanich-model",
+ "kermanich-proto",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "kermanich-conform"
 version = "0.1.0"
 dependencies = [
@@ -1094,6 +1119,7 @@ dependencies = [
  "fastrand",
  "jiff",
  "kermanich-acme",
+ "kermanich-dns",
  "kermanich-file",
  "kermanich-github",
  "kermanich-model",
@@ -1119,16 +1145,30 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "kermanich-backup",
  "kermanich-file",
  "kermanich-model",
  "kermanich-proto",
  "rcgen",
  "ring",
+ "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "time",
  "tokio",
+ "tokio-rustls",
  "zeroize",
+]
+
+[[package]]
+name = "kermanich-dns"
+version = "0.1.0"
+dependencies = [
+ "kermanich-proto",
+ "ring",
+ "tokio",
 ]
 
 [[package]]
@@ -1162,6 +1202,19 @@ dependencies = [
  "kermanich-model",
  "saphyr-parser",
  "serde",
+]
+
+[[package]]
+name = "kermanich-gate"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kermanich-proto",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

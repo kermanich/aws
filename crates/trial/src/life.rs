@@ -39,6 +39,9 @@ impl Courier for NoCourier {
             if volume {
                 return Ok(secrets::Reply::Ok);
             }
+            if matches!(r, secrets::Request::Exists { .. }) {
+                return Ok(secrets::Reply::Exists(true));
+            }
             Err(Fault::new("NotHere", "the final test has no courier"))
         })
     }
@@ -74,7 +77,7 @@ pub struct Machine {
     /// At most this many databases.
     pub most: usize,
     pub courier: Arc<dyn Courier>,
-    pub authorities: builtin::aws::certificate::Authorities,
+    pub authorities: builtin::certificate::Authorities,
 }
 pub struct Life {
     pub api: Arc<Api>,

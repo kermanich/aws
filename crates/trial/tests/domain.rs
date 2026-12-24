@@ -8,7 +8,10 @@ use bench::{Bench, REGION, minutes};
 use kermanich_acme::sim::{Authority, DIRECTORY};
 use kermanich_aws_sim::Settings;
 use kermanich_control::{
-    builtin::aws::{certificate::CertificateRow, domain::RECORD, entry::BALANCER},
+    builtin::{
+        aws::{domain::RECORD, entry::BALANCER},
+        certificate::CertificateRow,
+    },
     courier::{Courier, placements},
     nodes::NodeState,
     traffic,
@@ -127,13 +130,11 @@ async fn a_public_name_with_its_certificate() {
     );
     assert!(said("certificate.warning").contains("staging"));
 
-    // The machines may fetch the key, and nothing of ours but the courier has it.
+    // Nobody needs the key before a route serves the name. Only the courier has it.
     let good = row(b).good.unwrap();
     assert_eq!(good.version, 1);
-    let p = placements(&b.life.view());
-    assert_eq!(p.copies.len(), 1);
-    assert_eq!((&p.copies[0].copy, &p.copies[0].node), (&d.id, &Bench::node(1)));
-    assert!(w.keys.0.lock().unwrap().contains_key(&p.copies[0].secrets[0]));
+    assert!(placements(&b.life.view()).copies.is_empty());
+    assert!(w.keys.0.lock().unwrap().keys().any(|k| k.secret == d.id && k.version == 1));
 
     // Everything goes, the name before what it leads to.
     b.life.apply(&b.empty(), bench::TARGET).await.unwrap();
@@ -173,6 +174,12 @@ async fn it_is_renewed_in_time_and_the_old_one_serves_until_then() {
     let c = &e.hosts[0].certificates;
     assert_eq!((c.len(), c[0].hosts.clone()), (1, vec!["shop.example.com".to_owned()]));
     assert_eq!((&c[0].chain, c[0].what.version), (&first.chain, 1));
+    // A balancer reaches every machine, so each may fetch the key.
+    let d = w.b.object("Domain/shop").id;
+    let p = placements(&w.b.life.view());
+    let one = p.copies.iter().find(|c| c.copy == d).expect("a machine with the key");
+    assert_eq!((&one.node, one.secrets[0].version), (&Bench::node(1), 1));
+    assert!(w.keys.0.lock().unwrap().contains_key(&one.secrets[0]));
 
     // Killed again and again. Two days of three pass before it begins.
     let begin = w.b.trial.machine.world.now();
@@ -181,7 +188,8 @@ async fn it_is_renewed_in_time_and_the_old_one_serves_until_then() {
         w.b = w.b.restart();
         assert_eq!(issued(&w.b), Some(1), "too early");
     }
-    for _ in 0..200 {
+    // Between a third and a fifth of its life is left then, so that not all come at once.
+    for _ in 0..220 {
         if issued(&w.b) == Some(2) {
             break;
         }
@@ -191,7 +199,7 @@ async fn it_is_renewed_in_time_and_the_old_one_serves_until_then() {
     let second = row(&w.b).good.unwrap();
     assert_eq!(second.version, 2);
     let at = w.b.trial.machine.world.now();
-    assert!(at < first.until - 20 * 3_600_000, "{} hours", (at - begin) / 3_600_000);
+    assert!(at < first.until - 13 * 3_600_000, "{} hours", (at - begin) / 3_600_000);
     assert!(w.authority.count().0 <= 6, "{:?}", w.authority.count());
     assert_eq!(traffic::edge(&w.b.life.view()).hosts[0].certificates[0].what.version, 2);
     // Later the old key goes.
@@ -249,7 +257,7 @@ async fn mistakes_are_found_in_the_plan() {
     for (text, why) in [
         (files(&w, "  certificate: {from: acme}\n"), "asks you to accept its terms"),
         (bad("  visibility: public\n", ""), "has to be public"),
-        (bad("  class: aws\n  to:", "  to:"), "is required for a public name"),
+        (bad("  class: aws\n  to:", "  to:"), "`aws` is only for the class aws"),
         (bad("  class: aws\n  aws: {vpc", "  aws: {vpc"), "has to be an Entry of the class aws"),
         (
             good.clone()

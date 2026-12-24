@@ -26,8 +26,13 @@ pub struct Bench {
 pub fn minutes(n: u64) -> Duration {
     Duration::from_secs(60 * n)
 }
+/// A test can ask for several. `KERMANICH_SEED=2195,4225` gives them in this order, and the last one for all others.
 pub fn seed() -> u64 {
-    let seed = std::env::var("KERMANICH_SEED").ok().and_then(|s| s.parse().ok());
+    thread_local!(static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    let n = ASKED.replace(ASKED.get() + 1);
+    let all = std::env::var("KERMANICH_SEED").unwrap_or_default();
+    let all: Vec<u64> = all.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    let seed = all.get(n).or(all.last()).copied();
     let seed = seed.unwrap_or_else(|| fastrand::u64(..10_000));
     println!("KERMANICH_SEED={seed}");
     seed

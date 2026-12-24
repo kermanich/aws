@@ -32,6 +32,7 @@ fn delete(w: &World, id: &str, free: bool) -> Perform {
             now: w.now(),
             cloud: Some(c),
             machine: Some(machine),
+            copied_from: None,
         },
         call: Call {
             step: "delete".into(),

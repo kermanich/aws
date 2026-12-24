@@ -89,6 +89,7 @@ impl Engine for Aws {
             child_kinds: vec![],
             needs_network: true,
             in_cloud: true,
+            program: kermanich_proto::version::Program::this(),
         }
     }
     fn check(&self, o: &Object) -> Vec<Fault> {

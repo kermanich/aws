@@ -27,5 +27,6 @@ clap.workspace = true
 [dev-dependencies]
 kermanich-acme = { workspace = true, features = ["sim"] }
 kermanich-courier.workspace = true
+kermanich-proto = { workspace = true, features = ["cases"] }
 [lints]
 workspace = true
